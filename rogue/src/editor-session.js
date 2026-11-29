@@ -80,6 +80,7 @@ function withTimeout(p, ms, fallback) {
  *   onSizeWarning?: (stats: import('./sync.js').NodeStats, key: 'ops' | 'opBytes' | 'crdtBytes') => void,
  *   onError?: (error: import('./crdt_error.js').CrdtError) => void,
  *   onDocDeleted?: (docId: string) => void,
+ *   onLimit?: (info: { kind: string, level: 'warning' | 'exceeded', limit: number, used: number }) => void,
  *   comments?: {
  *     render?: (threads: import('./comments.js').ResolvedThread[]) => void,
  *     onClick?: (commentId: string) => void,
@@ -128,6 +129,7 @@ export async function createEditorSession({
   onSizeWarning,
   onError,
   onDocDeleted,
+  onLimit,
   comments: commentsOpt,
   suggestions: suggestionsOpt,
 }) {
@@ -379,6 +381,7 @@ export async function createEditorSession({
       onCommentChanged: () => comments?.handleRemoteChange(),
       onSuggestionChanged: () => suggestions?.handleRemoteChange(),
       onDocDeleted,
+      onLimit,
       // Verdicts the server has already recorded, delivered before the op
       // stream: skip them here (the ops arrive below), keep them locally so the
       // next load starts from the same set, and let endLoad validate once.

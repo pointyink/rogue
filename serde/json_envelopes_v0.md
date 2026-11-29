@@ -43,6 +43,8 @@ they do not know.
 | `sync_counts` | s→c | `counts: {"<replica>": {"n", "max"}}` | What the server holds per replica. A larger `n` than the client's cache is an op it never received; a larger `max` is a missing tail. |
 | `sync_rejections` | s→c | `rejected: {"<replica>:<seq>": ["<engine version>", …]}` | Recorded verdicts: the op cannot be rendered by those engines. A set, because a verdict is per engine — a client skips only if its own version is listed, and a fixed engine reconsiders. The op is still in the stream. |
 | `reject_op` | c→s | `gid`, `version` | A client's verdict about one op. Writer-only; recorded, never enforced. |
+| `limit_warning` | s→c | `kind`, `limit`, `used` | The document is approaching a ceiling. `kind` names the policy (`room_bytes`, `op_bytes`, `account_bytes`); the client can warn without knowing the number in advance. |
+| `limit_exceeded` | s→c | `kind`, `limit`, `used` | An op was **dropped** because a ceiling was hit. The writer must be told: the alternative is an edit that silently retries forever. |
 
 ## Mapping notes
 
@@ -51,6 +53,14 @@ they do not know.
   numeric, which is all a fixture needs.
 - `n` and `max` are bytes-of-the-wire numbers, not ids: `max` is the highest
   `seq` the server holds for that replica.
+
+## Limits
+
+`limit_warning` and `limit_exceeded` are one shape (`kind`, `limit`, `used`) with
+two severities. The server is the only place that knows a ceiling, so it does the
+arithmetic and the client reacts: a warning is a nudge, an exceeded is a drop that
+must be visible. New policies are new `kind` values — a client that has never heard
+of one can still say "this document has hit a limit".
 
 ## API
 

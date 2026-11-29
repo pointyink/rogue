@@ -34,6 +34,7 @@
  *   onSizeWarning?: (stats: import('./sync.js').NodeStats, key: 'ops' | 'opBytes' | 'crdtBytes') => void,
  *   onError?: (error: import('./crdt_error.js').CrdtError) => void,
  *   onDocDeleted?: (docId: string) => void,
+ *   onLimit?: (info: { kind: string, level: 'warning' | 'exceeded', limit: number, used: number }) => void,
  *   comments?: {
  *     render?: (threads: import('./comments.js').ResolvedThread[]) => void,
  *     onClick?: (commentId: string) => void,
@@ -51,7 +52,7 @@
  * @param {EditorSessionOptions} options
  * @returns {Promise<{ node: import('./sync.js').RogueNode, comments: import('./comments.js').Comments | null, suggestions: import('./suggestions.js').Suggestions | null, deleteDoc: () => void, pendingCount: () => Promise<number> }>}
  */
-export function createEditorSession({ element, doc, win, serializeNode, omitNode, unwrapNode, opaqueNode, setMode, getCollapsedSelection, getSelectionRange, onClick, paste, wsUrl, docId, getToken, isNewDoc, readOnly, onStatus, onProgress, onReady, onCommit, onOpTooLarge, onDocTooLarge, onBadEdit, onSyncStart, sizeWarn, onSizeWarning, onError, onDocDeleted, comments: commentsOpt, suggestions: suggestionsOpt, }: EditorSessionOptions): Promise<{
+export function createEditorSession({ element, doc, win, serializeNode, omitNode, unwrapNode, opaqueNode, setMode, getCollapsedSelection, getSelectionRange, onClick, paste, wsUrl, docId, getToken, isNewDoc, readOnly, onStatus, onProgress, onReady, onCommit, onOpTooLarge, onDocTooLarge, onBadEdit, onSyncStart, sizeWarn, onSizeWarning, onError, onDocDeleted, onLimit, comments: commentsOpt, suggestions: suggestionsOpt, }: EditorSessionOptions): Promise<{
     node: import("./sync.js").RogueNode;
     comments: import("./comments.js").Comments | null;
     suggestions: import("./suggestions.js").Suggestions | null;
@@ -103,6 +104,12 @@ export type EditorSessionOptions = EditorSurface & {
     onSizeWarning?: (stats: import("./sync.js").NodeStats, key: "ops" | "opBytes" | "crdtBytes") => void;
     onError?: (error: import("./crdt_error.js").CrdtError) => void;
     onDocDeleted?: (docId: string) => void;
+    onLimit?: (info: {
+        kind: string;
+        level: "warning" | "exceeded";
+        limit: number;
+        used: number;
+    }) => void;
     comments?: {
         render?: (threads: import("./comments.js").ResolvedThread[]) => void;
         onClick?: (commentId: string) => void;

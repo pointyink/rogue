@@ -109,6 +109,7 @@ function frameVariable(disc, payload) {
  *   onCommentChanged?: (info: { comment_id: string, op: string }) => void,
  *   onSuggestionChanged?: (info: { suggestion_id: string, op: string }) => void,
  *   onDocDeleted?: (docId: string) => void,
+ *   onLimit?: (info: { kind: string, level: 'warning' | 'exceeded', limit: number, used: number }) => void,
  *   onRejections?: (gids: string[]) => void,
  *   persist?: boolean,
  * }} SyncClientOptions
@@ -131,7 +132,7 @@ const WS_PROTOCOL = 'rogue.jwt'
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onDocDeleted, onRejections, persist = true }) {
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onDocDeleted, onRejections, onLimit, persist = true }) {
   /** @type {WebSocket | null} */
   let ws = null
   let retryDelay = 1000
@@ -589,6 +590,19 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
           // A suggestion changed server-side (REST). Same signal-and-refetch
           // pattern as comments.
           onSuggestionChanged?.({ suggestion_id: msg.suggestion_id, op: msg.op })
+        }
+        if (msg?.type === 'limit_warning' || msg?.type === 'limit_exceeded') {
+          // The server enforces the ceiling and sends the numbers with the event,
+          // so a client can say something useful without knowing the policy in
+          // advance. `exceeded` means an op was dropped — the writer has to hear
+          // about it, or the edit retries into a void.
+          onLimit?.({
+            kind: typeof msg.kind === 'string' ? msg.kind : 'unknown',
+            level: msg.type === 'limit_exceeded' ? 'exceeded' : 'warning',
+            limit: typeof msg.limit === 'number' ? msg.limit : 0,
+            used: typeof msg.used === 'number' ? msg.used : 0,
+          })
+          return
         }
         if (msg?.type === 'doc_deleted') {
           // The doc was deleted server-side — stop retrying and flush local state.

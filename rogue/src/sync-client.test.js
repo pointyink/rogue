@@ -745,6 +745,39 @@ describe('createSyncClient checkpoint', () => {
     )
   })
 
+  it('surfaces a limit as a warning or a drop, with the server\'s numbers', async () => {
+    const onLimit = vi.fn()
+    createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-1',
+      docId: 'doc-1',
+      mergeOp: () => {},
+      getToken: () => Promise.resolve('token-1'),
+      onLimit,
+    })
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+
+    ws.emitMessage(frame(DISC_JSON_ENVELOPE, jsonPayload({
+      type: 'limit_warning', kind: 'room_bytes', limit: 1048576, used: 900000,
+    })))
+    await vi.waitFor(() =>
+      expect(onLimit).toHaveBeenCalledWith({ kind: 'room_bytes', level: 'warning', limit: 1048576, used: 900000 }),
+    )
+
+    ws.emitMessage(frame(DISC_JSON_ENVELOPE, jsonPayload({
+      type: 'limit_exceeded', kind: 'room_bytes', limit: 1048576, used: 1048600,
+    })))
+    await vi.waitFor(() =>
+      expect(onLimit).toHaveBeenLastCalledWith({ kind: 'room_bytes', level: 'exceeded', limit: 1048576, used: 1048600 }),
+    )
+
+    // An old server (no fields) still produces a usable event rather than nothing.
+    ws.emitMessage(frame(DISC_JSON_ENVELOPE, jsonPayload({ type: 'limit_exceeded' })))
+    await vi.waitFor(() =>
+      expect(onLimit).toHaveBeenLastCalledWith({ kind: 'unknown', level: 'exceeded', limit: 0, used: 0 }),
+    )
+  })
+
   it('clears local state and fires onDocDeleted on a doc_deleted envelope', async () => {
     const onDocDeleted = vi.fn()
     createSyncClient({
