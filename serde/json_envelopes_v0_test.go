@@ -113,3 +113,29 @@ func TestJsonEnvelopesArePayloadOnly(t *testing.T) {
 		t.Fatalf("JsonEnvelopeV0Disc = %d, want 5", JsonEnvelopeV0Disc)
 	}
 }
+
+// The limit pair is one shape at two severities: a client that renders one can
+// render the other, and the policy name travels with the number so the client
+// never has to know the ceiling in advance.
+func TestEncodeLimitEnvelopesExactBytes(t *testing.T) {
+	warn, err := EncodeLimitWarning("room_bytes", 1048576, 900000)
+	if err != nil {
+		t.Fatalf("warning: %v", err)
+	}
+	if got, want := string(warn), `{"type":"limit_warning","kind":"room_bytes","limit":1048576,"used":900000}`; got != want {
+		t.Fatalf("warning = %s, want %s", got, want)
+	}
+
+	over, err := EncodeLimitExceeded("room_bytes", 1048576, 1048600)
+	if err != nil {
+		t.Fatalf("exceeded: %v", err)
+	}
+	if got, want := string(over), `{"type":"limit_exceeded","kind":"room_bytes","limit":1048576,"used":1048600}`; got != want {
+		t.Fatalf("exceeded = %s, want %s", got, want)
+	}
+
+	// The type is discoverable without decoding the body.
+	if typ := JsonTypeOf(over); typ != JsonTypeLimitExceeded {
+		t.Fatalf("JsonTypeOf = %q, want %q", typ, JsonTypeLimitExceeded)
+	}
+}

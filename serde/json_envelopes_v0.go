@@ -30,6 +30,8 @@ const (
 	JsonTypeSyncCounts     = "sync_counts"
 	JsonTypeSyncRejections = "sync_rejections"
 	JsonTypeRejectOp       = "reject_op"
+	JsonTypeLimitWarning   = "limit_warning"
+	JsonTypeLimitExceeded  = "limit_exceeded"
 )
 
 // SyncStart precedes the op stream: the total byte size of what is coming, so the
@@ -77,6 +79,31 @@ type RejectOp struct {
 	Type    string `json:"type"`
 	GID     string `json:"gid"`
 	Version string `json:"version"`
+}
+
+// Limit is a ceiling the server enforces, and where the document stands against
+// it. `kind` names the policy (`room_bytes`, `op_bytes`, `account_bytes`) so a new
+// one is a new kind, not a new message type — the additive-evolution rule this
+// envelope exists for.
+//
+// Both limit messages carry the same shape: a warning is "you are close", an
+// exceeded is "this op was dropped". A client that can render one can render the
+// other, and neither has to know the server's policy to say something useful.
+type Limit struct {
+	Type  string `json:"type"`
+	Kind  string `json:"kind"`
+	Limit int64  `json:"limit"`
+	Used  int64  `json:"used"`
+}
+
+// EncodeLimitWarning reports that a document is approaching a ceiling.
+func EncodeLimitWarning(kind string, limit, used int64) ([]byte, error) {
+	return json.Marshal(Limit{Type: JsonTypeLimitWarning, Kind: kind, Limit: limit, Used: used})
+}
+
+// EncodeLimitExceeded reports that an op was dropped because a ceiling was hit.
+func EncodeLimitExceeded(kind string, limit, used int64) ([]byte, error) {
+	return json.Marshal(Limit{Type: JsonTypeLimitExceeded, Kind: kind, Limit: limit, Used: used})
 }
 
 // EncodeSyncStart returns the payload for the outer json_envelope_v0 frame.
