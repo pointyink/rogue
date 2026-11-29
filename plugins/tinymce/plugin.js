@@ -14,6 +14,9 @@ import { serializeNode, omitNode, unwrapNode } from './scrub.js'
  * @property {(payload: Uint8Array) => void} [onCommit]
  * @property {(bytes: number, limit: number) => void} [onOpTooLarge] Passed through
  *   to the engine — fires when an edit is rejected for exceeding maxOpBytes.
+ * @property {(info: { kind: string, level: 'warning' | 'exceeded', limit: number, used: number }) => void} [onLimit]
+ *   Passed through to the engine — a server-enforced ceiling was approached or an
+ *   op was dropped because of it.
  * @property {() => void} [onDocTooLarge] Passed through to the engine — fires when
  *   an edit can't be applied because the document is at storage capacity.
  * @property {(error: { type: number, name: string, desc?: string }) => void} [onError]
