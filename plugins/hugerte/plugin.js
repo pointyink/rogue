@@ -19,6 +19,17 @@ import { serializeNode, omitNode, unwrapNode } from './scrub.js'
  *   op was dropped because of it.
  * @property {() => void} [onDocTooLarge] Passed through to the engine — fires when
  *   an edit can't be applied because the document is at storage capacity.
+ * @property {(info: { html: string, normalized: string }) => void} [onBadEdit]
+ *   Passed through to the engine — an edit was refused because the browser would
+ *   have mangled it; `normalized` is what the parser makes of it.
+ * @property {(bytes: number) => void} [onSyncStart]
+ *   Passed through to the engine — the size of the incoming op stream, for a
+ *   progress indicator.
+ * @property {{ ops?: number, opBytes?: number, crdtBytes?: number }} [sizeWarn]
+ *   Thresholds for the local size warning; `onSizeWarning` fires once per
+ *   crossing, and re-arms below half.
+ * @property {(stats: { visLen: number, ops: number, opBytes: number, crdtBytes: number, parked: number }, key: 'ops' | 'opBytes' | 'crdtBytes') => void} [onSizeWarning]
+ *   Passed through to the engine — the document crossed a `sizeWarn` threshold.
  * @property {(error: { type: number, name: string, desc?: string }) => void} [onError]
  *   Passed through to the engine — fires when an operation fails for a reason
  *   other than the known limits. Receives the structured WASM error
