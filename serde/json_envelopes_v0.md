@@ -29,10 +29,15 @@ they do not know.
 2. **Fields are additive.** New fields are optional; unknown keys are ignored.
    Removing or renaming a field is a new message type, not an edit.
 3. **The payload is payload only.** `disc: 5` + length is the caller's frame.
-4. **Host messages are not here.** Comments, suggestions, usage limits and doc
-   deletion are defined by the service, not the engine. The engine forwards them
-   by type without understanding them; the registry that keeps both sets from
-   colliding lives with the service.
+4. **Host messages are not here — except where the engine must act on them.**
+   Comments, suggestions and doc deletion are defined by the service; the engine
+   forwards them by type without understanding them. **Limits are the exception
+   and are defined here**, because the engine has to *act* on them: an op the
+   server dropped cannot be retried blindly, and only the engine holds the queue
+   that would retry it. `kind` keeps the engine free of the policy — the service
+   names the ceiling, the engine surfaces it. The registry that keeps the two
+   sets of comments/suggestions types from colliding still lives with the
+   service.
 
 ## Messages
 
@@ -43,7 +48,7 @@ they do not know.
 | `sync_counts` | s→c | `counts: {"<replica>": {"n", "max"}}` | What the server holds per replica. A larger `n` than the client's cache is an op it never received; a larger `max` is a missing tail. |
 | `sync_rejections` | s→c | `rejected: {"<replica>:<seq>": ["<engine version>", …]}` | Recorded verdicts: the op cannot be rendered by those engines. A set, because a verdict is per engine — a client skips only if its own version is listed, and a fixed engine reconsiders. The op is still in the stream. |
 | `reject_op` | c→s | `gid`, `version` | A client's verdict about one op. Writer-only; recorded, never enforced. |
-| `limit_warning` | s→c | `kind`, `limit`, `used` | The document is approaching a ceiling. `kind` names the policy (`room_bytes`, `op_bytes`, `account_bytes`); the client can warn without knowing the number in advance. |
+| `limit_warning` | s→c | `kind`, `limit`, `used` | The document is approaching a ceiling. `kind` names the policy — the ones the service sends today are `room_bytes` (one ephemeral room) and `account_bytes` (the month's budget); the client can warn without knowing the number in advance. |
 | `limit_exceeded` | s→c | `kind`, `limit`, `used` | An op was **dropped** because a ceiling was hit. The writer must be told: the alternative is an edit that silently retries forever. |
 
 ## Mapping notes
@@ -64,8 +69,11 @@ of one can still say "this document has hit a limit".
 
 ## API
 
-Go: `serde.EncodeSyncCounts`, `serde.DecodeSyncCounts`, … — one pair per message,
-plus `serde.JsonTypeOf` for dispatch.
+Go: `serde.EncodeSyncCounts`, `serde.DecodeSyncCounts`, … — one pair per message
+where both directions exist, plus `serde.JsonTypeOf` for dispatch. The limit
+messages are **encode-only**: the service is the only sender, and the client half
+reads them by hand (they are a handful of fields; a decoder would be a Go
+dependency in the browser for no gain).
 
 JS: the same shape lands with the client half (sending `reject_op` and consuming
 `sync_counts`/`sync_rejections`), as `@pointyink/serde/json_envelopes_v0`. Until

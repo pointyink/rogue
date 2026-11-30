@@ -14,9 +14,11 @@ package serde
 //     by both decoders. That is why these are JSON and not a byte struct: adding
 //     a byte field means minting a new discriminator.
 //
-// Host-defined messages (comments, usage limits, doc deletion) are deliberately
-// not here: the engine forwards them opaquely by type. The registry that keeps
-// the two sets from colliding lives with the service (docs/json-envelopes.md).
+// Host-defined messages (comments, doc deletion) are deliberately not here: the
+// engine forwards them opaquely by type. Limits are the exception — the engine
+// must act on a dropped op, so their shape is defined here — and `kind` keeps the
+// policy with the service. The registry that keeps the host sets from colliding
+// lives with the service (docs/json-envelopes.md).
 
 import (
 	"encoding/json"
