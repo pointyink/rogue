@@ -681,32 +681,36 @@ pub const Doc = struct {
         return true;
     }
 
-    fn applyInsert(self: *Doc, op: InsertOp, slab_ix: u32) !void {
+    /// The slot this insert will follow. Pure — no mutation — so a caller can
+    /// predict the landing spot before applying (the JS layer's op bounds).
+    fn insertPred(self: *Doc, op: InsertOp) !u32 {
         const anchor_slot = if (op.anchor) |a| self.slotOf(a.replica, a.seq) else 0;
         if (op.anchor != null and anchor_slot == 0) return error.MissingAnchor;
 
         // Two cheap exits before any scan: an op that outranks everything is
         // placed right after its anchor (this is every locally minted op), and
         // an anchor at the tail has nothing after it.
-        var pred: u32 = 0;
         if (op.rank > self.max_rank or (anchor_slot != 0 and anchor_slot == self.treap.lastSlot())) {
-            pred = anchor_slot;
-        } else {
-            var cur = if (anchor_slot != 0) self.treap.next(anchor_slot) else self.treap.first();
-            while (cur != 0) {
-                const ord = ids.compare(
-                    self.rank_of[cur],
-                    self.seq_of[cur],
-                    self.replica_of[cur],
-                    op.rank,
-                    op.id.seq,
-                    op.id.replica,
-                );
-                if (ord != .gt) break;
-                cur = self.treap.next(cur);
-            }
-            pred = if (cur != 0) self.treap.prev(cur) else self.treap.lastSlot();
+            return anchor_slot;
         }
+        var cur = if (anchor_slot != 0) self.treap.next(anchor_slot) else self.treap.first();
+        while (cur != 0) {
+            const ord = ids.compare(
+                self.rank_of[cur],
+                self.seq_of[cur],
+                self.replica_of[cur],
+                op.rank,
+                op.id.seq,
+                op.id.replica,
+            );
+            if (ord != .gt) break;
+            cur = self.treap.next(cur);
+        }
+        return if (cur != 0) self.treap.prev(cur) else self.treap.lastSlot();
+    }
+
+    fn applyInsert(self: *Doc, op: InsertOp, slab_ix: u32) !void {
+        var pred = try self.insertPred(op);
         try self.reserveSlots(op.text.len);
         for (op.text, 0..) |c, i| {
             const slot = self.allocSlot(
@@ -853,9 +857,123 @@ pub const Doc = struct {
         return self.treap.totalLength();
     }
 
+    /// Visible index of an id, or null when it is hidden or unknown.
+    pub fn visIndexOf(self: *Doc, id: EventId) ?u32 {
+        const slot = self.slotOf(id.replica, id.seq);
+        if (slot == 0) return null;
+        return self.treap.visIndexOf(slot);
+    }
+
+    /// Nearest visible slot strictly before `slot`, or 0.
+    fn prevVisibleSlot(self: *Doc, slot: u32) u32 {
+        var x = self.treap.prev(slot);
+        while (x != 0 and self.vis[x] == 0) x = self.treap.prev(x);
+        return x;
+    }
+
+    /// Nearest visible slot strictly after `slot`, or 0.
+    fn nextVisibleSlot(self: *Doc, slot: u32) u32 {
+        var x = self.treap.next(slot);
+        while (x != 0 and self.vis[x] == 0) x = self.treap.next(x);
+        return x;
+    }
+
+    /// Nearest visible slot at or before `slot`, or 0.
+    fn floorVisibleSlot(self: *Doc, slot: u32) u32 {
+        var x = slot;
+        while (x != 0 and self.vis[x] == 0) x = self.treap.prev(x);
+        return x;
+    }
+
+    pub fn prevVisibleId(self: *Doc, id: EventId) ?EventId {
+        const slot = self.slotOf(id.replica, id.seq);
+        if (slot == 0) return null;
+        const p = self.prevVisibleSlot(slot);
+        return if (p == 0) null else self.idOf(p);
+    }
+
+    pub fn nextVisibleId(self: *Doc, id: EventId) ?EventId {
+        const slot = self.slotOf(id.replica, id.seq);
+        if (slot == 0) return null;
+        const n = self.nextVisibleSlot(slot);
+        return if (n == 0) null else self.idOf(n);
+    }
+
     pub fn idAt(self: *Doc, vis_index: u32) ?EventId {
         const slot = self.treap.visAt(vis_index);
         return if (slot == 0) null else self.idOf(slot);
+    }
+
+    pub const VisBounds = struct { min: u32, max: u32 };
+
+    /// The visible index range an op can change, valid before *and* after it
+    /// applies (v2's `visIxBounds`): the op's own slots when they are visible,
+    /// otherwise the visible neighbours bracketing them. The JS layer turns this
+    /// into a DOM region to re-render, so the bound is deliberately a superset.
+    pub fn opVisBounds(self: *Doc, op: *const Op) !VisBounds {
+        const vis_len = self.visibleLength();
+        if (vis_len == 0) return .{ .min = 0, .max = 0 };
+
+        var first: u32 = 0;
+        var last: u32 = 0;
+        var applied = true;
+        switch (op.*) {
+            .insert => |ins| {
+                applied = self.isApplied(ins.id);
+                if (applied) {
+                    first = self.slotOf(ins.id.replica, ins.id.seq);
+                    last = first + @as(u32, @intCast(ins.text.len)) - 1;
+                } else {
+                    // It will land immediately after its placement predecessor.
+                    first = try self.insertPred(ins);
+                    last = first;
+                }
+            },
+            .hide => |vis| {
+                if (vis.targets.len == 0) return error.InvalidOp;
+                first = self.slotOf(vis.targets[0].id.replica, vis.targets[0].id.seq);
+                const t = vis.targets[vis.targets.len - 1];
+                last = self.slotOf(t.id.replica, t.id.seq) + t.len - 1;
+            },
+            .show => |vis| {
+                if (vis.targets.len == 0) return error.InvalidOp;
+                first = self.slotOf(vis.targets[0].id.replica, vis.targets[0].id.seq);
+                const t = vis.targets[vis.targets.len - 1];
+                last = self.slotOf(t.id.replica, t.id.seq) + t.len - 1;
+            },
+        }
+        if (first == 0) return .{ .min = 0, .max = vis_len - 1 };
+
+        const floor = self.floorVisibleSlot(first);
+        const min: u32 = if (floor == 0) 0 else (self.treap.visIndexOf(floor) orelse 0);
+
+        if (!applied) {
+            const next = self.nextVisibleSlot(last);
+            const max: u32 = if (next == 0) vis_len - 1 else (self.treap.visIndexOf(next) orelse vis_len - 1);
+            return .{ .min = min, .max = max };
+        }
+        if (self.treap.visIndexOf(last)) |ix| return .{ .min = min, .max = ix };
+        const next = self.nextVisibleSlot(last);
+        const max: u32 = if (next == 0) vis_len - 1 else (self.treap.visIndexOf(next) orelse vis_len - 1);
+        return .{ .min = min, .max = max };
+    }
+
+    /// Render the inclusive range between two ids. Unknown ids and inverted
+    /// ranges are errors, never a silently empty string.
+    pub fn renderRangeAlloc(self: *Doc, allocator: std.mem.Allocator, start: EventId, end: EventId) ![]u16 {
+        const start_slot = self.slotOf(start.replica, start.seq);
+        const end_slot = self.slotOf(end.replica, end.seq);
+        if (start_slot == 0 or end_slot == 0) return error.UnknownId;
+
+        var out = std.ArrayListUnmanaged(u16).empty;
+        errdefer out.deinit(allocator);
+        var s = start_slot;
+        while (true) {
+            if (self.vis[s] != 0) try out.append(allocator, self.ch[s]);
+            if (s == end_slot) return out.toOwnedSlice(allocator);
+            s = self.treap.next(s);
+            if (s == 0) return error.InvalidRange; // end sorts before start
+        }
     }
 
     pub fn renderAlloc(self: *Doc, allocator: std.mem.Allocator) ![]u16 {
@@ -1740,4 +1858,91 @@ test "a batch counts only the events it applied" {
         .{ .insert = op },
     })));
     try expectRender(&doc, "ax");
+}
+
+test "visible index, neighbours and ranged render" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c', 'd' });
+    const a = EventId{ .replica = 1, .seq = 1 };
+    const b = EventId{ .replica = 1, .seq = 2 };
+    const c = EventId{ .replica = 1, .seq = 3 };
+    const d = EventId{ .replica = 1, .seq = 4 };
+
+    try std.testing.expectEqual(@as(?u32, 0), doc.visIndexOf(a));
+    try std.testing.expectEqual(@as(?u32, 3), doc.visIndexOf(d));
+
+    var buf: [4]Target = undefined;
+    _ = try doc.localHide(1, 2, &buf); // b, c hidden
+    try std.testing.expectEqual(@as(?u32, null), doc.visIndexOf(b));
+    try std.testing.expectEqual(@as(?u32, 1), doc.visIndexOf(d));
+
+    // Neighbours skip hidden runs.
+    const next_of_a = doc.nextVisibleId(a) orelse return error.NoNext;
+    try std.testing.expectEqual(d.seq, next_of_a.seq);
+    const prev_of_d = doc.prevVisibleId(d) orelse return error.NoPrev;
+    try std.testing.expectEqual(a.seq, prev_of_d.seq);
+    try std.testing.expectEqual(@as(?EventId, null), doc.prevVisibleId(a));
+    try std.testing.expectEqual(@as(?EventId, null), doc.nextVisibleId(d));
+
+    // Ranged render is inclusive and skips hidden chars inside the range.
+    const full = try doc.renderRangeAlloc(std.testing.allocator, a, d);
+    defer std.testing.allocator.free(full);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 'a', 'd' }, full);
+
+    const middle = try doc.renderRangeAlloc(std.testing.allocator, b, c);
+    defer std.testing.allocator.free(middle);
+    try std.testing.expectEqual(@as(usize, 0), middle.len);
+
+    // Unknown id / inverted range are errors, not empty strings.
+    try std.testing.expectError(error.UnknownId, doc.renderRangeAlloc(std.testing.allocator, a, .{ .replica = 9, .seq = 1 }));
+    try std.testing.expectError(error.InvalidRange, doc.renderRangeAlloc(std.testing.allocator, d, a));
+}
+
+test "op bounds name the region a payload changes" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
+    const a = EventId{ .replica = 1, .seq = 1 };
+    const c = EventId{ .replica = 1, .seq = 3 };
+
+    // An insert that has not landed yet, outranking everything: it lands right
+    // after its anchor, so the region is the anchor and the next visible char.
+    var ins = InsertOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 99,
+        .anchor = a,
+        .text = &[_]u16{'X'},
+    };
+    ins.deps[0] = a;
+    ins.deps_len = 1;
+    const ib = try doc.opVisBounds(&Op{ .insert = ins });
+    try std.testing.expectEqual(@as(u32, 0), ib.min);
+    try std.testing.expectEqual(@as(u32, 1), ib.max);
+
+    // At the end of the document the region is the tail char.
+    ins.anchor = c;
+    const ib_end = try doc.opVisBounds(&Op{ .insert = ins });
+    try std.testing.expectEqual(@as(u32, 2), ib_end.min);
+    try std.testing.expectEqual(@as(u32, 2), ib_end.max);
+
+    // Before applying, a hide names the char it hides; after applying, the
+    // neighbours bracketing the gap (the JS re-renders that block).
+    const b = EventId{ .replica = 1, .seq = 2 };
+    var hide = VisOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 99,
+        .targets = &[_]Target{.{ .id = b, .len = 1 }},
+    };
+    hide.deps[0] = a; // the insert op that created the run, not its last char
+    hide.deps_len = 1;
+
+    const before = try doc.opVisBounds(&Op{ .hide = hide });
+    try std.testing.expectEqual(@as(u32, 1), before.min);
+    try std.testing.expectEqual(@as(u32, 1), before.max);
+
+    _ = try doc.apply(MultiOp.one(&Op{ .hide = hide }));
+    const after = try doc.opVisBounds(&Op{ .hide = hide });
+    try std.testing.expectEqual(@as(u32, 0), after.min);
+    try std.testing.expectEqual(@as(u32, 1), after.max);
 }

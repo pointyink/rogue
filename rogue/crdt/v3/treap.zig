@@ -348,6 +348,22 @@ pub const Treap = struct {
         return 0;
     }
 
+    /// Visible index of `slot`, or null when it is hidden. The mirror of
+    /// `indexOf`, counting only visible nodes on the way up.
+    pub fn visIndexOf(self: *Treap, slot: u32) ?u32 {
+        if (self.vis[slot] == 0) return null;
+        var idx = self.nodes[self.nodes[slot].left].vis_size;
+        var x = slot;
+        while (self.nodes[x].parent != 0) {
+            const p = self.nodes[x].parent;
+            if (self.nodes[p].right == x) {
+                idx += self.nodes[self.nodes[p].left].vis_size + self.vis[p];
+            }
+            x = p;
+        }
+        return idx;
+    }
+
     pub fn updateVis(self: *Treap, slot: u32) void {
         var x = slot;
         while (x != 0) {
@@ -401,4 +417,25 @@ test "treap orders, indexes and counts visibility" {
     try std.testing.expectEqual(@as(u32, 4), t.visibleLength());
     try std.testing.expectEqual(@as(u32, 3), t.visAt(1));
     try std.testing.expectEqual(@as(u32, 4), t.visAt(2));
+}
+
+test "visIndexOf counts only visible nodes before the slot" {
+    var vis = [_]u8{0} ** 8;
+    var t = try Treap.init(std.testing.allocator, 8, &vis);
+    defer t.deinit();
+
+    var slot: u32 = 1;
+    while (slot <= 5) : (slot += 1) {
+        vis[slot] = 1;
+        t.attach(slot);
+        t.append(slot);
+    }
+    try std.testing.expectEqual(@as(?u32, 0), t.visIndexOf(1));
+    try std.testing.expectEqual(@as(?u32, 4), t.visIndexOf(5));
+
+    vis[2] = 0;
+    t.updateVis(2);
+    try std.testing.expectEqual(@as(?u32, null), t.visIndexOf(2));
+    try std.testing.expectEqual(@as(?u32, 1), t.visIndexOf(3));
+    try std.testing.expectEqual(@as(?u32, 2), t.visIndexOf(4));
 }
