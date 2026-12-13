@@ -69,6 +69,23 @@ pub fn build(b: *std.Build) void {
     const wasm_u8_step = b.step("wasm-u8", "Build the byte-native WASM module");
     wasm_u8_step.dependOn(&install_u8.step);
 
+    // v3 engine module: a separate artifact so v2's ABI, its committed base64
+    // wasm and `wasm-check` are untouched.
+    const wasm_v3_root = b.createModule(.{
+        .root_source_file = b.path("crdt/v3/wasm.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+    });
+    const wasm_v3 = b.addExecutable(.{
+        .name = "rogue_v3",
+        .root_module = wasm_v3_root,
+    });
+    wasm_v3.entry = .disabled;
+    wasm_v3.rdynamic = true;
+    wasm_v3.root_module.strip = true;
+    const wasm_v3_step = b.step("wasm-v3", "Build the v3 WASM module");
+    wasm_v3_step.dependOn(&b.addInstallArtifact(wasm_v3, .{}).step);
+
     // Tests. Run a single test with:  zig build test -Dtest-filter="<name substring>"
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this substring");
     const tests = b.addTest(.{
@@ -92,6 +109,17 @@ pub fn build(b: *std.Build) void {
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
     test_step.dependOn(&b.addRunArtifact(v3_tests).step);
+
+    // The ABI is code with tests of its own: drive the exports natively.
+    const v3_abi_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("crdt/v3/wasm.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    test_step.dependOn(&b.addRunArtifact(v3_abi_tests).step);
 
     // v3 benchmarks are separate so `zig build test` stays fast.
     const v3_bench = b.addTest(.{
@@ -118,4 +146,14 @@ pub fn build(b: *std.Build) void {
     });
     const v3_wasm_step = b.step("test-wasm", "Compile the v3 tests for wasm32-wasi");
     v3_wasm_step.dependOn(&v3_wasm_tests.step);
+
+    // The ABI is exercised natively by its own tests and compiled for wasm here.
+    const v3_wasm_abi = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("crdt/v3/wasm.zig"),
+            .target = wasm_test_target,
+            .optimize = optimize,
+        }),
+    });
+    v3_wasm_step.dependOn(&v3_wasm_abi.step);
 }

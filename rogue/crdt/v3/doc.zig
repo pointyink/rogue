@@ -435,10 +435,15 @@ pub const Doc = struct {
         self.cap = new_cap;
     }
 
+    /// Number of applied events (the unit `unapply` counts).
+    pub fn appliedCount(self: *const Doc) u32 {
+        return @intCast(self.applied_log.items.len);
+    }
+
     /// Reserve slab space for `n` slots. `applyInsert` calls this once per run
     /// so appending the run cannot fail midway; without it an OOM on the third
     /// char would leave a partial insert that a retry duplicates.
-    fn reserveSlots(self: *Doc, n: usize) !void {
+    pub fn reserveSlots(self: *Doc, n: usize) !void {
         const want: u64 = @as(u64, self.len) + n + 1;
         while (want > self.cap) {
             const next = std.math.mul(u32, self.cap, 2) catch return error.OutOfMemory;

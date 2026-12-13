@@ -215,6 +215,18 @@ pub fn encode(allocator: std.mem.Allocator, op: Op) ![]align(8) u8 {
 /// The buffer must be **4-byte aligned** and little-endian; the encoder returns
 /// an 8-aligned buffer. A network frame should be aligned, or copied once on
 /// the host side.
+/// Length of the frame at the start of `bytes`. A multi-op payload is a
+/// concatenation of frames; this walks it without decoding twice, and the
+/// alignment is preserved because every encoded frame is 4-byte sized.
+pub fn frameLen(bytes: []const u8) DecodeError!usize {
+    if (bytes.len < header_size) return error.Truncated;
+    if (bytes[off_magic0] != magic0 or bytes[off_magic1] != magic1) return error.BadMagic;
+    if (bytes[off_version] != version) return error.BadVersion;
+    const total: usize = @intCast(readU32(bytes, off_total));
+    if (total < header_size or total > bytes.len) return error.BadLength;
+    return total;
+}
+
 pub fn decode(bytes: []const u8) DecodeError!View {
     if (bytes.len < header_size) return error.Truncated;
     if (@intFromPtr(bytes.ptr) % 4 != 0) return error.Unaligned;
@@ -453,4 +465,25 @@ test "codec rejects a misaligned base" {
     @memcpy(raw[1..][0..buf.len], buf);
     try std.testing.expect(@intFromPtr(raw.ptr + 1) % 4 != 0);
     try std.testing.expectError(error.Unaligned, decode(raw[1..][0..buf.len]));
+}
+
+test "frameLen walks a concatenated payload" {
+    var doc = try doc_mod.Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const ins = try doc.localInsert(0, &[_]u16{'a'});
+    const buf = [_]u16{'a'};
+    _ = buf;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f1 = try encode(a, .{ .insert = ins });
+    const f2 = try encode(a, .{ .insert = ins });
+
+    // Concatenate and walk it.
+    const joined = try a.alloc(u8, f1.len + f2.len);
+    @memcpy(joined[0..f1.len], f1);
+    @memcpy(joined[f1.len..], f2);
+    try std.testing.expectEqual(f1.len, try frameLen(joined));
+    try std.testing.expectEqual(f2.len, try frameLen(joined[f1.len..]));
 }
