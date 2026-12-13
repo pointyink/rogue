@@ -3,7 +3,9 @@ const ids = @import("ids.zig");
 const Treap = @import("treap.zig").Treap;
 
 pub const EventId = ids.EventId;
-pub const MAX_DEPS = 16;
+/// Prototype ceiling on the causal frontier. The plan expects 1-2; raise or make
+/// dynamic before exposing a doc to >64 concurrent unmerged heads.
+pub const MAX_DEPS = 64;
 
 pub const Target = struct { id: EventId, len: u32 };
 
@@ -68,6 +70,36 @@ fn nextPow2(n: u32) u32 {
     return p;
 }
 
+fn eventKey(rep: u16, seq: u32) u64 {
+    return (@as(u64, rep) << 32) | @as(u64, seq);
+}
+
+pub const Frontier = struct { replica: u16, seq: u32, rank: u32 };
+
+/// A materialized fold at a version: the ordered `(id, char, rank, vis)` nodes
+/// plus the frontier. `next_seq` belongs to the authoring replica only.
+pub const Snapshot = struct {
+    allocator: std.mem.Allocator,
+    author: u16,
+    next_seq: u32,
+    version: []Frontier,
+    replica: []u16,
+    seq: []u32,
+    ch: []u16,
+    rank: []u32,
+    vis: []u8,
+
+    pub fn deinit(self: *Snapshot) void {
+        const a = self.allocator;
+        a.free(self.version);
+        a.free(self.replica);
+        a.free(self.seq);
+        a.free(self.ch);
+        a.free(self.rank);
+        a.free(self.vis);
+    }
+};
+
 /// v3 document: a flat sequence of (id, char, rank, vis) nodes in parallel
 /// arrays, plus the event graph's frontier. The treap owns order/size/visible
 /// counts; this struct owns the data. Separate from the v2 `crdt/` modules.
@@ -93,8 +125,6 @@ pub const Doc = struct {
     h_count: u32 = 0,
     applied_rank: std.AutoHashMapUnmanaged(u64, u32),
     frontier: std.AutoHashMapUnmanaged(u64, Frontier),
-
-    pub const Frontier = struct { replica: u16, seq: u32, rank: u32 };
 
     pub fn init(allocator: std.mem.Allocator, replica: u16, cap: u32) !Doc {
         const c = nextPow2(@max(cap, 64));
@@ -260,6 +290,7 @@ pub const Doc = struct {
         self.rank_of = try a.realloc(self.rank_of, new_cap);
         self.ch = try a.realloc(self.ch, new_cap);
         self.vis = try a.realloc(self.vis, new_cap);
+        self.treap.setVis(self.vis);
         self.vis_rank = try a.realloc(self.vis_rank, new_cap);
         self.vis_seq = try a.realloc(self.vis_seq, new_cap);
         self.vis_rep = try a.realloc(self.vis_rep, new_cap);
@@ -305,7 +336,13 @@ pub const Doc = struct {
             out[n] = .{ .replica = v.replica, .seq = v.seq };
             n += 1;
         }
-        return out[0..n];
+        const deps = out[0..n];
+        std.sort.pdq(EventId, deps, {}, struct {
+            fn lt(_: void, a: EventId, b: EventId) bool {
+                return a.key() < b.key();
+            }
+        }.lt);
+        return deps;
     }
 
     fn frontierRank(self: *Doc) u32 {
@@ -385,6 +422,9 @@ pub const Doc = struct {
     // ── apply ──────────────────────────────────────────────────────────────
 
     pub fn apply(self: *Doc, op: Op) !void {
+        // At-least-once delivery: a re-delivered event is a no-op. A same-id op
+        // with different bytes is a fork, detected by the sync layer's byte compare.
+        if (self.applied_rank.contains(op.id().key())) return;
         for (op.deps()) |dep| {
             if (!self.applied_rank.contains(dep.key())) return error.MissingDep;
         }
@@ -483,6 +523,90 @@ pub const Doc = struct {
         }
         return out.toOwnedSlice(allocator);
     }
+
+    // ── snapshot ───────────────────────────────────────────────────────────
+
+    pub fn snapshotAlloc(self: *Doc, allocator: std.mem.Allocator) !Snapshot {
+        const n: usize = @intCast(self.treap.totalLength());
+        const replica = try allocator.alloc(u16, n);
+        const seq = try allocator.alloc(u32, n);
+        const ch = try allocator.alloc(u16, n);
+        const rank = try allocator.alloc(u32, n);
+        const vis = try allocator.alloc(u8, n);
+        errdefer {
+            allocator.free(replica);
+            allocator.free(seq);
+            allocator.free(ch);
+            allocator.free(rank);
+            allocator.free(vis);
+        }
+        var s = self.treap.first();
+        var i: usize = 0;
+        while (s != 0) : (i += 1) {
+            replica[i] = self.replica_of[s];
+            seq[i] = self.seq_of[s];
+            ch[i] = self.ch[s];
+            rank[i] = self.rank_of[s];
+            vis[i] = self.vis[s];
+            s = self.treap.next(s);
+        }
+
+        const version = try allocator.alloc(Frontier, self.frontier.count());
+        errdefer allocator.free(version);
+        var it = self.frontier.valueIterator();
+        var j: usize = 0;
+        while (it.next()) |v| {
+            version[j] = v.*;
+            j += 1;
+        }
+        std.sort.pdq(Frontier, version, {}, struct {
+            fn lt(_: void, a: Frontier, b: Frontier) bool {
+                return eventKey(a.replica, a.seq) < eventKey(b.replica, b.seq);
+            }
+        }.lt);
+
+        return .{
+            .allocator = allocator,
+            .author = self.replica,
+            .next_seq = self.next_seq,
+            .version = version,
+            .replica = replica,
+            .seq = seq,
+            .ch = ch,
+            .rank = rank,
+            .vis = vis,
+        };
+    }
+
+    /// Restore a snapshot. The same authoring replica resumes its `next_seq`;
+    /// any other replica must not already appear in the snapshot (mint a fresh
+    /// id instead), so a restore can never re-issue an existing (replica, seq).
+    pub fn fromSnapshot(allocator: std.mem.Allocator, snap: *const Snapshot, replica: u16) !Doc {
+        if (snap.author != replica) {
+            for (snap.replica) |r| {
+                if (r == replica) return error.ReplicaAlreadyUsed;
+            }
+            for (snap.version) |v| {
+                if (v.replica == replica) return error.ReplicaAlreadyUsed;
+            }
+        }
+        const cap: u32 = @intCast(@max(snap.rank.len + 8, 64));
+        var doc = try Doc.init(allocator, replica, cap);
+        errdefer doc.deinit();
+
+        var i: usize = 0;
+        while (i < snap.rank.len) : (i += 1) {
+            const slot = try doc.allocSlot(snap.replica[i], snap.seq[i], snap.rank[i], snap.ch[i], snap.vis[i]);
+            doc.treap.insertAfter(doc.treap.last(), slot);
+            try doc.applied_rank.put(allocator, eventKey(snap.replica[i], snap.seq[i]), snap.rank[i]);
+        }
+        for (snap.version) |v| {
+            try doc.frontier.put(allocator, eventKey(v.replica, v.seq), v);
+            try doc.applied_rank.put(allocator, eventKey(v.replica, v.seq), v.rank);
+        }
+        doc.next_seq = if (snap.author == replica) snap.next_seq else 1;
+        return doc;
+    }
 };
 
 // ── tests ───────────────────────────────────────────────────────────────────
@@ -572,6 +696,15 @@ test "concurrent show/hide converge by key" {
     try expectRender(&bb, "ac");
 }
 
+fn expectSnapshotEq(a: *const Snapshot, b: *const Snapshot) !void {
+    try std.testing.expectEqualSlices(u16, a.replica, b.replica);
+    try std.testing.expectEqualSlices(u32, a.seq, b.seq);
+    try std.testing.expectEqualSlices(u16, a.ch, b.ch);
+    try std.testing.expectEqualSlices(u32, a.rank, b.rank);
+    try std.testing.expectEqualSlices(u8, a.vis, b.vis);
+    try std.testing.expectEqualSlices(Frontier, a.version, b.version);
+}
+
 test "random concurrent histories converge" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -617,8 +750,7 @@ test "random concurrent histories converge" {
             }
         }
 
-        var results = std.ArrayListUnmanaged([]u16).empty;
-        defer results.deinit(aa);
+        var first_snap: ?Snapshot = null;
 
         var pass: u32 = 0;
         while (pass < 4) : (pass += 1) {
@@ -646,12 +778,109 @@ test "random concurrent histories converge" {
                 start = end;
             }
 
-            for (ordered) |op| try fresh.apply(op);
-            try results.append(aa, try fresh.renderAlloc(aa));
-        }
-
-        for (results.items[1..]) |other| {
-            try std.testing.expectEqualSlices(u16, results.items[0], other);
+            for (ordered) |op| {
+                try fresh.apply(op);
+                try fresh.apply(op); // at-least-once: duplicate is a no-op
+            }
+            const snap = try fresh.snapshotAlloc(aa);
+            if (first_snap) |*first| {
+                try expectSnapshotEq(first, &snap);
+            } else {
+                first_snap = snap;
+            }
         }
     }
+}
+
+test "apply is idempotent" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const ins = try doc.localInsert(0, &[_]u16{ 'a', 'b' });
+    try doc.apply(.{ .insert = ins });
+    try doc.apply(.{ .insert = ins });
+    try std.testing.expectEqual(@as(u32, 2), doc.totalLength());
+    try expectRender(&doc, "ab");
+}
+
+test "snapshot round trip preserves state and next seq" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'h', 'i' });
+
+    var snap = try doc.snapshotAlloc(std.testing.allocator);
+    defer snap.deinit();
+    var restored = try Doc.fromSnapshot(std.testing.allocator, &snap, 1);
+    defer restored.deinit();
+
+    try expectRender(&restored, "hi");
+    try std.testing.expectEqual(doc.next_seq, restored.next_seq);
+
+    const a = try doc.localInsert(2, &[_]u16{'!'});
+    const b = try restored.localInsert(2, &[_]u16{'!'});
+    try std.testing.expectEqual(a.id.seq, b.id.seq);
+    try expectRender(&doc, "hi!");
+    try expectRender(&restored, "hi!");
+}
+
+test "snapshot restore with a fresh replica starts at seq 1" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'h', 'i' });
+
+    var snap = try doc.snapshotAlloc(std.testing.allocator);
+    defer snap.deinit();
+    var restored = try Doc.fromSnapshot(std.testing.allocator, &snap, 2);
+    defer restored.deinit();
+
+    const ins = try restored.localInsert(0, &[_]u16{'!'});
+    try std.testing.expectEqual(@as(u16, 2), ins.id.replica);
+    try std.testing.expectEqual(@as(u32, 1), ins.id.seq);
+    try expectRender(&restored, "!hi");
+}
+
+test "snapshot restore rejects reusing a replica id in the snapshot" {
+    var doc1 = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc1.deinit();
+    const base = try doc1.localInsert(0, &[_]u16{'a'});
+
+    var doc2 = try Doc.init(std.testing.allocator, 2, 64);
+    defer doc2.deinit();
+    try doc2.apply(.{ .insert = base });
+    const op2 = try doc2.localInsert(1, &[_]u16{'b'});
+    try doc1.apply(.{ .insert = op2 });
+
+    var snap = try doc1.snapshotAlloc(std.testing.allocator);
+    defer snap.deinit();
+    try std.testing.expectError(
+        error.ReplicaAlreadyUsed,
+        Doc.fromSnapshot(std.testing.allocator, &snap, 2),
+    );
+}
+
+test "serialized tiebreak is (rank, replica, seq)" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const ins = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
+    const b = doc.idAt(1) orelse return error.NoB;
+
+    // R2 hides b with seq 3; R3 shows it with seq 2; both rank 2.
+    // Replica-first order makes the show (rep 3) win, so b stays visible.
+    var hide_op = VisOp{
+        .id = .{ .replica = 2, .seq = 3 },
+        .rank = 2,
+        .targets = &[_]Target{.{ .id = b, .len = 1 }},
+    };
+    hide_op.deps[0] = ins.id;
+    hide_op.deps_len = 1;
+    var show_op = VisOp{
+        .id = .{ .replica = 3, .seq = 2 },
+        .rank = 2,
+        .targets = &[_]Target{.{ .id = b, .len = 1 }},
+    };
+    show_op.deps[0] = ins.id;
+    show_op.deps_len = 1;
+
+    try doc.apply(.{ .hide = hide_op });
+    try doc.apply(.{ .show = show_op });
+    try expectRender(&doc, "abc");
 }

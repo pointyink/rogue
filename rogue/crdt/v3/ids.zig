@@ -20,11 +20,11 @@ pub const EventId = struct {
     }
 };
 
-/// Compare two serialized-order keys.
+/// Compare two serialized-order keys: rank, then replica, then seq.
 pub fn compare(rank_a: u32, seq_a: u32, rep_a: u16, rank_b: u32, seq_b: u32, rep_b: u16) std.math.Order {
     if (rank_a != rank_b) return std.math.order(rank_a, rank_b);
-    if (seq_a != seq_b) return std.math.order(seq_a, seq_b);
-    return std.math.order(rep_a, rep_b);
+    if (rep_a != rep_b) return std.math.order(rep_a, rep_b);
+    return std.math.order(seq_a, seq_b);
 }
 
 /// Lamport height: one more than the greatest parent rank. Roots are 1.
@@ -41,10 +41,10 @@ test "EventId key round trips" {
     try std.testing.expectEqual(@as(u32, 1234), EventId.fromKey(id.key()).seq);
 }
 
-test "compare orders rank, then seq, then replica" {
+test "compare orders rank, then replica, then seq" {
     try std.testing.expectEqual(std.math.Order.lt, compare(1, 5, 9, 2, 1, 1));
-    try std.testing.expectEqual(std.math.Order.lt, compare(1, 5, 9, 1, 6, 1));
-    try std.testing.expectEqual(std.math.Order.lt, compare(1, 5, 2, 1, 5, 3));
+    try std.testing.expectEqual(std.math.Order.lt, compare(1, 5, 2, 1, 6, 3));
+    try std.testing.expectEqual(std.math.Order.lt, compare(1, 5, 2, 1, 6, 2));
     try std.testing.expectEqual(std.math.Order.eq, compare(1, 5, 2, 1, 5, 2));
 }
 
