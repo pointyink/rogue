@@ -99,7 +99,7 @@ function withTimeout(p, ms, fallback) {
  * engine node and (if enabled) the comments/suggestions APIs.
  *
  * @param {EditorSessionOptions} options
- * @returns {Promise<{ node: import('./sync.js').RogueNode, comments: import('./comments.js').Comments | null, suggestions: import('./suggestions.js').Suggestions | null, presence: { subscribe: (fn: (peers: import('./presence.js').Peer[]) => void) => () => void } | null, deleteDoc: () => void, pendingCount: () => Promise<number> }>}
+ * @returns {Promise<{ node: import('./sync.js').RogueNode, comments: import('./comments.js').Comments | null, suggestions: import('./suggestions.js').Suggestions | null, presence: { subscribe: (fn: (peers: import('./presence.js').Peer[]) => void) => () => void, destroy: () => void } | null, deleteDoc: () => void, pendingCount: () => Promise<number> }>}
  */
 export async function createEditorSession({
   element,
@@ -442,7 +442,15 @@ export async function createEditorSession({
     node,
     comments,
     suggestions,
-    presence: presence ? { subscribe: presence.subscribe } : null,
+    presence: presence
+      ? {
+          subscribe: presence.subscribe,
+          /** Stop the presence timers/listeners. Call when a host tears the
+           *  session down without a page unload (a single-page host swapping
+           *  docs), or the controller keeps crdt/rope/element alive. */
+          destroy: presence.destroy,
+        }
+      : null,
     deleteDoc: () => syncClient?.sendDelete(),
     /** Unacked local ops (0 when there is no sync client). A recovery panel
      *  shows this as "N ops not sent" — the usual stuck-sync symptom. */

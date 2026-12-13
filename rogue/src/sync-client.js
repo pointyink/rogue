@@ -590,8 +590,13 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         }
         if (msg?.type === 'presence') {
           // Ephemeral position for another member of the doc. Never stored, and
-          // absent unless the host enabled presence.
-          onPresence?.(msg)
+          // absent unless the host enabled presence. A host callback that throws
+          // must not abort the message loop.
+          try {
+            onPresence?.(msg)
+          } catch (err) {
+            console.error('[sync-client] presence handler failed:', err)
+          }
           return
         }
         if (msg?.type === 'suggestion_changed') {
