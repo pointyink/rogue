@@ -55,11 +55,11 @@ pub const Op = union(enum) {
         };
     }
 
-    pub fn deps(self: Op) []const EventId {
-        return switch (self) {
-            .insert => |o| o.depsSlice(),
-            .hide => |o| o.depsSlice(),
-            .show => |o| o.depsSlice(),
+    pub fn deps(self: *const Op) []const EventId {
+        return switch (self.*) {
+            .insert => |*o| o.depsSlice(),
+            .hide => |*o| o.depsSlice(),
+            .show => |*o| o.depsSlice(),
         };
     }
 };
