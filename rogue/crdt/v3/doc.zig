@@ -171,6 +171,10 @@ pub const Doc = struct {
     /// scan beats a hash map; the sort is what keeps local deps deterministic.
     frontier: [MAX_DEPS]Frontier = undefined,
     frontier_len: u8 = 0,
+    /// Highest applied rank. A rank above it means the placement scan breaks at
+    /// the first node, so an op can be placed after its anchor with no scan —
+    /// which is every locally minted op.
+    max_rank: u32 = 0,
     /// Applied events in application order, with the undo data `unapply`
     /// needs. The clock is deliberately not rewound.
     applied_log: std.ArrayListUnmanaged(Applied),
@@ -597,6 +601,7 @@ pub const Doc = struct {
             .show => |o| try self.applyVisRecorded(o, 1, removed_buf[0..removed_len]),
         }
         self.recordRank(op_slab, op_id.seq, op.rank());
+        self.max_rank = @max(self.max_rank, op.rank());
         for (removed_buf[0..removed_len]) |dep| _ = self.frontierRemove(dep.key());
         try self.frontierPut(.{
             .replica = op_id.replica,
@@ -609,11 +614,11 @@ pub const Doc = struct {
         const anchor_slot = if (op.anchor) |a| self.slotOf(a.replica, a.seq) else 0;
         if (op.anchor != null and anchor_slot == 0) return error.MissingAnchor;
 
-        // Typing appends after the last node, so it needs no rank scan at all.
-        // Everything else scans from the anchor for the first node that outranks
-        // this op (ties by replica, seq — the serialized order).
+        // Two cheap exits before any scan: an op that outranks everything is
+        // placed right after its anchor (this is every locally minted op), and
+        // an anchor at the tail has nothing after it.
         var pred: u32 = 0;
-        if (anchor_slot != 0 and anchor_slot == self.treap.lastSlot()) {
+        if (op.rank > self.max_rank or (anchor_slot != 0 and anchor_slot == self.treap.lastSlot())) {
             pred = anchor_slot;
         } else {
             var cur = if (anchor_slot != 0) self.treap.next(anchor_slot) else self.treap.first();
@@ -737,6 +742,7 @@ pub const Doc = struct {
         const start = self.removed_pool.items.len - rec.removed_len;
         try self.restoreFrontier(self.removed_pool.items[start..], rec.id);
         self.removed_pool.items.len = start;
+        self.max_rank = self.frontierRank() - 1;
     }
 
     fn unapplyVis(self: *Doc, rec: VisRec) !void {
@@ -752,6 +758,7 @@ pub const Doc = struct {
         const start = self.removed_pool.items.len - rec.removed_len;
         try self.restoreFrontier(self.removed_pool.items[start..], rec.id);
         self.removed_pool.items.len = start;
+        self.max_rank = self.frontierRank() - 1;
     }
 
     /// Restore exactly the frontier heads the op displaced. Re-adding every
@@ -866,6 +873,9 @@ pub const Doc = struct {
             const ix = try doc.ensureSeq(v.replica, v.seq);
             doc.recordRank(ix, v.seq, v.rank);
         }
+        var max_rank: u32 = 0;
+        for (snap.rank) |r| max_rank = @max(max_rank, r);
+        doc.max_rank = max_rank;
         doc.next_seq = if (snap.author == replica) snap.next_seq else 1;
         return doc;
     }
