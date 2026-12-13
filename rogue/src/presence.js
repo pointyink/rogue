@@ -15,7 +15,7 @@
 
 import { anchorForRange, resolveAnchor } from './comments.js'
 
-/** @typedef {{ start_id: string, end_id: string }} Cursor */
+/** @typedef {{ start_id: string, end_id: string, after?: boolean }} Cursor */
 /** @typedef {ReturnType<typeof createPresence>} Presence */
 /** @typedef {{ left: number, top: number, height: number }} CaretRect */
 /**
@@ -55,11 +55,23 @@ export function caretRect(win, range) {
   const box = typeof collapsed.getBoundingClientRect === 'function'
     ? collapsed.getBoundingClientRect()
     : null
-  if (!box || (box.height === 0 && box.width === 0)) return null
+  if (box && (box.height > 0 || box.width > 0)) {
+    return {
+      left: box.left + win.scrollX,
+      top: box.top + win.scrollY,
+      height: box.height || 18,
+    }
+  }
+  // An empty line has no collapsed-range box; its block does.
+  const el = range.startNode.nodeType === 1
+    ? /** @type {Element} */ (range.startNode)
+    : range.startNode.parentElement
+  const fallback = el?.getBoundingClientRect()
+  if (!fallback || fallback.height === 0) return null
   return {
-    left: box.left + win.scrollX,
-    top: box.top + win.scrollY,
-    height: box.height || 18,
+    left: fallback.left + win.scrollX,
+    top: fallback.top + win.scrollY,
+    height: fallback.height,
   }
 }
 
@@ -84,8 +96,9 @@ export function createPresence({ crdt, rope, element, doc, win, send }) {
   let destroyed = false
 
   /**
-   * The local selection as anchors. A collapsed caret is a one-id cursor at the
-   * character it sits before (or the last character at the end of the doc).
+   * The local selection as anchors. A collapsed caret names the character it
+   * sits before; at the very end of the document there is no such character, so
+   * it names the last one with `after` set.
    * @returns {Cursor | null}
    */
   function cursorNow() {
@@ -102,22 +115,60 @@ export function createPresence({ crdt, rope, element, doc, win, send }) {
     }
     const ix = rope.domPosToVisIx(sel.anchorNode, sel.anchorOffset)
     if (ix === null) return null
-    const last = Math.max(0, crdt.visLen() - 1)
-    const id = crdt.idAtVisIx(Math.min(Math.max(ix, 0), last))
+    const len = crdt.visLen()
+    if (ix >= len) {
+      const last = len > 0 ? crdt.idAtVisIx(len - 1) : null
+      return last ? { start_id: last, end_id: last, after: true } : null
+    }
+    const id = crdt.idAtVisIx(ix)
     return id ? { start_id: id, end_id: id } : null
+  }
+
+  /**
+   * Resolve a caret to a DOM point.
+   *
+   * The character a caret names can be one that has no DOM position: the line
+   * break between two blocks is invisible, so `visIxToDomPos` returns null for
+   * it. Walk back to the last visible character and put the caret after it —
+   * that is the end of the line the user is on. A collapsed range on a tag
+   * boundary (an empty line, the end of a block) still has no box; the host
+   * falls back to the block's box, which is the line itself.
+   * @param {Cursor} cursor
+   */
+  function resolveCaret(cursor) {
+    let ix = crdt.visIxOf(cursor.start_id)
+    if (ix === null) return null
+    let pos = rope.visIxToDomPos(ix)
+    let after = cursor.after === true
+    while (!pos && ix > 0) {
+      ix -= 1
+      pos = rope.visIxToDomPos(ix)
+      after = true
+    }
+    if (!pos) return null
+    const node = pos.node
+    if (node.nodeType === 3) {
+      const t = /** @type {Text} */ (node)
+      const offset = after ? Math.min(t.data.length, pos.offset + 1) : pos.offset
+      return { startNode: t, startOffset: offset, endNode: t, endOffset: offset }
+    }
+    const el = /** @type {Element} */ (node)
+    let point = pos.offset
+    if (after) {
+      if (pos.offset >= el.childNodes.length && el.parentNode) {
+        // A close tag: the caret is after the element.
+        point = Array.from(el.parentNode.childNodes).indexOf(el) + 1
+        return { startNode: el.parentNode, startOffset: point, endNode: el.parentNode, endOffset: point }
+      }
+      point = Math.min(el.childNodes.length, pos.offset + 1)
+    }
+    return { startNode: el, startOffset: point, endNode: el, endOffset: point }
   }
 
   /** @param {Cursor | null} cursor */
   function resolve(cursor) {
     if (!cursor) return null
-    if (cursor.start_id === cursor.end_id) {
-      // A caret: the point before the character it names.
-      const ix = crdt.visIxOf(cursor.start_id)
-      if (ix === null) return null
-      const pos = rope.visIxToDomPos(ix)
-      if (!pos) return null
-      return { startNode: pos.node, startOffset: pos.offset, endNode: pos.node, endOffset: pos.offset }
-    }
+    if (cursor.start_id === cursor.end_id) return resolveCaret(cursor)
     return resolveAnchor(crdt, rope, cursor.start_id, cursor.end_id)
   }
 

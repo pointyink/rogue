@@ -40,7 +40,7 @@ export function createPresence({ crdt, rope, element, doc, win, send }: {
     refresh: () => void;
     destroy(): void;
 };
-/** @typedef {{ start_id: string, end_id: string }} Cursor */
+/** @typedef {{ start_id: string, end_id: string, after?: boolean }} Cursor */
 /** @typedef {ReturnType<typeof createPresence>} Presence */
 /** @typedef {{ left: number, top: number, height: number }} CaretRect */
 /**
@@ -59,6 +59,7 @@ export const PEER_TTL_MS: 10000;
 export type Cursor = {
     start_id: string;
     end_id: string;
+    after?: boolean;
 };
 export type Presence = ReturnType<typeof createPresence>;
 export type CaretRect = {

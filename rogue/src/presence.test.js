@@ -54,6 +54,22 @@ describe('presence', () => {
     expect(last[0].range.startOffset).toBe(0)
   })
 
+  it('resolves an end-of-document caret to the end of the last text', () => {
+    const { presence } = harness()
+    /** @type {any[]} */
+    const seen = []
+    presence.subscribe((peers) => seen.push(peers))
+
+    presence.receive({
+      type: 'presence',
+      user_id: 'peer-1',
+      cursor: { start_id: '1:2', end_id: '1:2', after: true },
+    })
+
+    const peer = seen.at(-1)[0]
+    expect(peer.range.startOffset).toBe(2) // end of the two-character line
+  })
+
   it('drops a peer that says it is not visible', () => {
     const { presence } = harness()
     /** @type {any[]} */
