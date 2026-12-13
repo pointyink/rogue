@@ -67,20 +67,16 @@ pub const Op = union(enum) {
 pub const VisUndo = struct { slot: u32, vis: u8, rank: u32, seq: u32, rep: u16 };
 pub const InsertRec = struct {
     id: EventId,
-    deps: [MAX_DEPS]EventId = undefined,
-    deps_len: u8 = 0,
     text_len: u32,
     first_slot: u32,
-    /// Bit i is set when deps[i] was a frontier head when this op was applied.
-    removed_mask: u64 = 0,
+    /// Number of removed frontier heads at the tail of `Doc.removed_pool`.
+    removed_len: u8 = 0,
 };
 pub const VisRec = struct {
     id: EventId,
-    deps: [MAX_DEPS]EventId = undefined,
-    deps_len: u8 = 0,
     undo: []VisUndo,
-    /// Bit i is set when deps[i] was a frontier head when this op was applied.
-    removed_mask: u64 = 0,
+    /// Number of removed frontier heads at the tail of `Doc.removed_pool`.
+    removed_len: u8 = 0,
 };
 pub const Applied = union(enum) { insert: InsertRec, vis: VisRec };
 
@@ -148,6 +144,9 @@ pub const Doc = struct {
     /// Applied events in application order, with the undo data `unapply`
     /// needs. The clock is deliberately not rewound.
     applied_log: std.ArrayListUnmanaged(Applied),
+    /// Stack of frontier heads removed by the applied ops, in application order.
+    /// Each applied record names a suffix of this (`removed_len`).
+    removed_pool: std.ArrayListUnmanaged(EventId),
 
     pub fn init(allocator: std.mem.Allocator, replica: u16, cap: u32) !Doc {
         const c = nextPow2(@max(cap, 64));
@@ -214,6 +213,7 @@ pub const Doc = struct {
             .applied_rank = .empty,
             .frontier = .empty,
             .applied_log = .empty,
+            .removed_pool = .empty,
         };
     }
 
@@ -238,6 +238,7 @@ pub const Doc = struct {
             }
         }
         self.applied_log.deinit(a);
+        self.removed_pool.deinit(a);
         self.applied_rank.deinit(a);
         self.frontier.deinit(a);
     }
@@ -460,33 +461,34 @@ pub const Doc = struct {
             if (!self.applied_rank.contains(dep.key())) return error.MissingDep;
         }
         const deps = op.deps();
-        var removed_mask: u64 = 0;
-        for (deps, 0..) |dep, i| {
-            if (i < 64 and self.frontier.contains(dep.key())) {
-                removed_mask |= @as(u64, 1) << @intCast(i);
+        var removed_buf: [MAX_DEPS]EventId = undefined;
+        var removed_len: u8 = 0;
+        for (deps) |dep| {
+            if (self.frontier.contains(dep.key())) {
+                removed_buf[removed_len] = dep;
+                removed_len += 1;
             }
         }
+        try self.removed_pool.ensureUnusedCapacity(self.allocator, removed_len);
         try self.applied_log.ensureUnusedCapacity(self.allocator, 1);
         switch (op) {
             .insert => |o| {
                 const first_slot = self.len + 1;
                 try self.applyInsert(o);
-                var rec = InsertRec{
+                self.removed_pool.appendSliceAssumeCapacity(removed_buf[0..removed_len]);
+                self.applied_log.appendAssumeCapacity(.{ .insert = .{
                     .id = o.id,
                     .text_len = @intCast(o.text.len),
                     .first_slot = first_slot,
-                    .removed_mask = removed_mask,
-                };
-                rec.deps_len = @intCast(deps.len);
-                @memcpy(rec.deps[0..deps.len], deps);
-                self.applied_log.appendAssumeCapacity(.{ .insert = rec });
+                    .removed_len = removed_len,
+                } });
             },
-            .hide => |o| try self.applyVisRecorded(o, 0, removed_mask),
-            .show => |o| try self.applyVisRecorded(o, 1, removed_mask),
+            .hide => |o| try self.applyVisRecorded(o, 0, removed_buf[0..removed_len]),
+            .show => |o| try self.applyVisRecorded(o, 1, removed_buf[0..removed_len]),
         }
         const op_id = op.id();
         try self.applied_rank.put(self.allocator, op_id.key(), op.rank());
-        for (op.deps()) |dep| _ = self.frontier.remove(dep.key());
+        for (removed_buf[0..removed_len]) |dep| _ = self.frontier.remove(dep.key());
         try self.frontier.put(self.allocator, op_id.key(), .{
             .replica = op_id.replica,
             .seq = op_id.seq,
@@ -549,7 +551,7 @@ pub const Doc = struct {
         }
     }
 
-    fn applyVisRecorded(self: *Doc, op: VisOp, visible: u8, removed_mask: u64) !void {
+    fn applyVisRecorded(self: *Doc, op: VisOp, visible: u8, removed: []const EventId) !void {
         var total: usize = 0;
         for (op.targets) |t| total += t.len;
         const undo = try self.allocator.alloc(VisUndo, total);
@@ -571,11 +573,12 @@ pub const Doc = struct {
             }
         }
         try self.applyVis(op, visible);
-        const deps = op.depsSlice();
-        var rec = VisRec{ .id = op.id, .undo = undo, .removed_mask = removed_mask };
-        rec.deps_len = @intCast(deps.len);
-        @memcpy(rec.deps[0..deps.len], deps);
-        self.applied_log.appendAssumeCapacity(.{ .vis = rec });
+        self.removed_pool.appendSliceAssumeCapacity(removed);
+        self.applied_log.appendAssumeCapacity(.{ .vis = .{
+            .id = op.id,
+            .undo = undo,
+            .removed_len = @intCast(removed.len),
+        } });
     }
 
     /// Un-apply the last `n` applied events. This is the v2 `revertTail` shape:
@@ -608,7 +611,10 @@ pub const Doc = struct {
         self.len = first - 1;
         self.rebuildHash();
         _ = self.applied_rank.remove(rec.id.key());
-        try self.restoreFrontier(rec.deps[0..rec.deps_len], rec.removed_mask, rec.id);
+        if (rec.removed_len > self.removed_pool.items.len) return error.InvalidUnapply;
+        const start = self.removed_pool.items.len - rec.removed_len;
+        try self.restoreFrontier(self.removed_pool.items[start..], rec.id);
+        self.removed_pool.items.len = start;
     }
 
     fn unapplyVis(self: *Doc, rec: VisRec) !void {
@@ -620,19 +626,21 @@ pub const Doc = struct {
             self.treap.updateVis(u.slot);
         }
         _ = self.applied_rank.remove(rec.id.key());
-        try self.restoreFrontier(rec.deps[0..rec.deps_len], rec.removed_mask, rec.id);
+        if (rec.removed_len > self.removed_pool.items.len) return error.InvalidUnapply;
+        const start = self.removed_pool.items.len - rec.removed_len;
+        try self.restoreFrontier(self.removed_pool.items[start..], rec.id);
+        self.removed_pool.items.len = start;
     }
 
-    /// Restore exactly the deps that were frontier heads when the op applied.
-    /// Re-adding every dep can leave an ancestor in the frontier, which is not
-    /// the minimal head set of the surviving prefix.
-    fn restoreFrontier(self: *Doc, deps: []const EventId, mask: u64, removed_id: EventId) !void {
+    /// Restore exactly the frontier heads the op displaced. Re-adding every
+    /// dep can leave an ancestor in the frontier, which is not the minimal head
+    /// set of the surviving prefix.
+    fn restoreFrontier(self: *Doc, removed: []const EventId, removed_id: EventId) !void {
         _ = self.frontier.remove(removed_id.key());
-        for (deps, 0..) |dep, i| {
-            if (i >= 64) break;
-            if ((mask & (@as(u64, 1) << @intCast(i))) == 0) continue;
+        try self.frontier.ensureUnusedCapacity(self.allocator, @intCast(removed.len));
+        for (removed) |dep| {
             const rank = self.applied_rank.get(dep.key()) orelse continue;
-            try self.frontier.put(self.allocator, dep.key(), .{
+            self.frontier.putAssumeCapacity(dep.key(), .{
                 .replica = dep.replica,
                 .seq = dep.seq,
                 .rank = rank,

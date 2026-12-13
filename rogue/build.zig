@@ -92,4 +92,15 @@ pub fn build(b: *std.Build) void {
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
     test_step.dependOn(&b.addRunArtifact(v3_tests).step);
+
+    // v3 benchmarks are separate so `zig build test` stays fast.
+    const v3_bench = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("crdt/v3/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const v3_bench_step = b.step("v3-bench", "Run v3 benchmarks");
+    v3_bench_step.dependOn(&b.addRunArtifact(v3_bench).step);
 }
