@@ -212,10 +212,12 @@ pub fn encode(allocator: std.mem.Allocator, op: Op) ![]align(8) u8 {
 }
 
 /// Decode one op without allocating. The returned `View` borrows `bytes`.
-/// The buffer must be at least 2-byte aligned (the encoder returns 8-aligned;
-/// a network frame should be aligned, or copied once on the host side).
+/// The buffer must be **4-byte aligned** and little-endian; the encoder returns
+/// an 8-aligned buffer. A network frame should be aligned, or copied once on
+/// the host side.
 pub fn decode(bytes: []const u8) DecodeError!View {
     if (bytes.len < header_size) return error.Truncated;
+    if (@intFromPtr(bytes.ptr) % 4 != 0) return error.Unaligned;
     if (bytes[off_magic0] != magic0 or bytes[off_magic1] != magic1) return error.BadMagic;
     if (bytes[off_version] != version) return error.BadVersion;
     const kind = std.meta.intToEnum(Kind, bytes[off_kind]) catch return error.BadKind;
@@ -234,7 +236,7 @@ pub fn decode(bytes: []const u8) DecodeError!View {
         .replica = readU16(bytes, off_id_replica),
         .seq = readU32(bytes, off_id_seq),
     };
-    if (id.replica == 0) return error.BadId;
+    if (id.replica == 0 or id.seq == 0) return error.BadId;
     const rank = readU32(bytes, off_rank);
     if (rank == 0) return error.BadShape;
 
@@ -266,19 +268,23 @@ pub fn decode(bytes: []const u8) DecodeError!View {
     if (targets_seq % 4 != 0) return error.Unaligned;
     if (targets_len % 4 != 0) return error.Unaligned;
 
-    const deps_rep_end = deps_rep + @as(usize, deps_len) * 2;
-    const deps_seq_end = deps_seq + @as(usize, deps_len) * 4;
-    const text_end = text_off + text_len * 2;
-    const targets_rep_end = targets_rep + targets_count * 2;
-    const targets_seq_end = targets_seq + targets_count * 4;
-    const targets_len_end = targets_len + targets_count * 4;
-    if (deps_rep_end > total or deps_seq_end > total or text_end > total or
-        targets_rep_end > total or targets_seq_end > total or targets_len_end > total)
+    // Compute in u64: on wasm32 `usize` is u32 and these offsets are wire u32,
+    // so the additions/multiplications can otherwise overflow.
+    const total64: u64 = total;
+    const deps_rep_end = @as(u64, deps_rep) + @as(u64, deps_len) * 2;
+    const deps_seq_end = @as(u64, deps_seq) + @as(u64, deps_len) * 4;
+    const text_end = @as(u64, text_off) + @as(u64, text_len) * 2;
+    const targets_rep_end = @as(u64, targets_rep) + @as(u64, targets_count) * 2;
+    const targets_seq_end = @as(u64, targets_seq) + @as(u64, targets_count) * 4;
+    const targets_len_end = @as(u64, targets_len) + @as(u64, targets_count) * 4;
+    if (deps_rep_end > total64 or deps_seq_end > total64 or text_end > total64 or
+        targets_rep_end > total64 or targets_seq_end > total64 or targets_len_end > total64)
     {
         return error.OutOfRange;
     }
-    if (deps_rep_end > deps_seq or deps_seq_end > text_off or text_end > targets_rep or
-        targets_rep_end > targets_seq or targets_seq_end > targets_len)
+    if (deps_rep_end > @as(u64, deps_seq) or deps_seq_end > @as(u64, text_off) or
+        text_end > @as(u64, targets_rep) or targets_rep_end > @as(u64, targets_seq) or
+        targets_seq_end > @as(u64, targets_len))
     {
         return error.OutOfRange;
     }
@@ -289,6 +295,7 @@ pub fn decode(bytes: []const u8) DecodeError!View {
         },
         .hide, .show => {
             if (text_len != 0 or targets_count == 0) return error.BadShape;
+            if (anchor != null) return error.BadFlags;
         },
     }
 
@@ -412,4 +419,38 @@ test "codec rejects malformed bytes" {
     defer std.testing.allocator.free(bad_total);
     writeU32(bad_total, off_total, @intCast(buf.len + 4));
     try std.testing.expectError(error.BadLength, decode(bad_total));
+
+    const bad_seq = try std.testing.allocator.dupe(u8, buf);
+    defer std.testing.allocator.free(bad_seq);
+    writeU32(bad_seq, off_id_seq, 0);
+    try std.testing.expectError(error.BadId, decode(bad_seq));
+
+    // An anchor on a hide/show is not a valid shape.
+    var hdoc = try doc_mod.Doc.init(std.testing.allocator, 1, 64);
+    defer hdoc.deinit();
+    _ = try hdoc.localInsert(0, &[_]u16{'a'});
+    var hbuf_targets: [8]Target = undefined;
+    const hide = try hdoc.localHide(0, 1, &hbuf_targets);
+    const hbuf = try encode(std.testing.allocator, .{ .hide = hide });
+    defer std.testing.allocator.free(hbuf);
+    const bad_anchor = try std.testing.allocator.dupe(u8, hbuf);
+    defer std.testing.allocator.free(bad_anchor);
+    bad_anchor[off_flags] |= flag_anchor;
+    writeU16(bad_anchor, off_anchor_replica, 1);
+    writeU32(bad_anchor, off_anchor_seq, 1);
+    try std.testing.expectError(error.BadFlags, decode(bad_anchor));
+}
+
+test "codec rejects a misaligned base" {
+    var doc = try doc_mod.Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const ins = try doc.localInsert(0, &[_]u16{'a'});
+    const buf = try encode(std.testing.allocator, .{ .insert = ins });
+    defer std.testing.allocator.free(buf);
+
+    const raw = try std.testing.allocator.alloc(u8, buf.len + 1);
+    defer std.testing.allocator.free(raw);
+    @memcpy(raw[1..][0..buf.len], buf);
+    try std.testing.expect(@intFromPtr(raw.ptr + 1) % 4 != 0);
+    try std.testing.expectError(error.Unaligned, decode(raw[1..][0..buf.len]));
 }
