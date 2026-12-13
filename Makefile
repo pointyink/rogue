@@ -1,4 +1,4 @@
-.PHONY: test test-zig test-rogue test-serde test-filesync build-serde verify typecheck fmt-check types-check wasm-check build-dist
+.PHONY: test test-zig test-rogue test-serde test-filesync build-serde verify typecheck fmt-check types-check wasm-check wasm-v3 build-dist
 
 test: test-zig test-rogue test-serde test-filesync
 
@@ -7,6 +7,9 @@ verify: test typecheck fmt-check types-check wasm-check build-dist
 
 test-zig:
 	cd rogue && zig build test
+	# The v3 core ships to the browser as wasm; compile the same corpus for the
+	# target so a target-specific break fails CI, not the ABI slice.
+	cd rogue && zig build test-wasm
 
 # vitest resolves @pointyink/serde/* through its package.json `exports`, which
 # points at the (gitignored) dist/ — build it first.
@@ -55,6 +58,13 @@ types-check:
 	cd plugins/tinymce && npm run build:types
 	cd plugins/hugerte && npm run build:types
 	git diff --exit-code -- serde/types rogue/types plugins/tinymce/types plugins/hugerte/types
+
+# The v3 engine module: build it and drive it through Node exactly the way the
+# browser will (static buffers, packed u64 ids, two replicas over the wire
+# frames). Catches ABI bugs that the native tests cannot see.
+wasm-v3:
+	cd rogue && zig build wasm-v3 -Doptimize=ReleaseSmall
+	cd rogue && node scripts/smoke-wasm-v3.mjs
 
 # The wasm the JS layer loads is committed as base64 in src/rogue.wasm.js.
 # Rebuild it from the Zig source and fail if the committed copy is stale.
