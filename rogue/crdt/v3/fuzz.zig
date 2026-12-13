@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const ids = @import("ids.zig");
 const doc_mod = @import("doc.zig");
 const codec = @import("codec.zig");
@@ -43,6 +44,13 @@ fn randomLocalOp(
     for (text) |*c| c.* = 'a' + @as(u16, @intCast(rand.uintLessThan(u8, 26)));
     const at = rand.uintLessThan(u32, vis_len + 1);
     return .{ .insert = try doc.localInsert(at, text) };
+}
+
+/// `V3_FUZZ_FULL=1` runs the long sweeps. Gated at comptime so the corpus also
+/// compiles for wasm, where `std.posix.getenv` does not exist.
+fn fullSweep() bool {
+    if (builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return false;
+    return std.posix.getenv("V3_FUZZ_FULL") != null;
 }
 
 fn expectSnapshotsEq(a: *const Snapshot, b: *const Snapshot) !void {
@@ -163,7 +171,7 @@ fn delayedNetwork(comptime n_replicas: usize, seed: u64, n_steps: usize) !void {
 test "convergence: v3 delayed per-channel network (seed sweep)" {
     // V2's equivalent is 6 replicas x 5000 steps x 40 seeds. Keep the default
     // fast for `zig build test`; `V3_FUZZ_FULL=1` runs the full sweep.
-    const full = std.posix.getenv("V3_FUZZ_FULL") != null;
+    const full = fullSweep();
     const seeds: u64 = if (full) 40 else 10;
     const steps: usize = if (full) 5000 else 1000;
     var seed: u64 = 1;
@@ -216,7 +224,7 @@ fn unapplyPrefix(seed: u64, n_steps: usize) !void {
 }
 
 test "unapply(k) equals a fresh prefix replay (seed sweep)" {
-    const full = std.posix.getenv("V3_FUZZ_FULL") != null;
+    const full = fullSweep();
     const seeds: u64 = if (full) 100 else 20;
     const steps: usize = if (full) 200 else 50;
     var seed: u64 = 1;
@@ -288,7 +296,7 @@ fn codecRoundTrip(seed: u64, n_steps: usize) !void {
 }
 
 test "codec: author/encode/decode/apply equals the author (seed sweep)" {
-    const full = std.posix.getenv("V3_FUZZ_FULL") != null;
+    const full = fullSweep();
     const seeds: u64 = if (full) 100 else 20;
     const steps: usize = if (full) 200 else 50;
     var seed: u64 = 1;

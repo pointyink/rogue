@@ -7,6 +7,9 @@ verify: test typecheck fmt-check types-check wasm-check build-dist
 
 test-zig:
 	cd rogue && zig build test
+	# The v3 core ships to the browser as wasm; compile the same corpus for the
+	# target so a target-specific break fails CI, not the ABI slice.
+	cd rogue && zig build test-wasm
 
 # vitest resolves @pointyink/serde/* through its package.json `exports`, which
 # points at the (gitignored) dist/ — build it first.

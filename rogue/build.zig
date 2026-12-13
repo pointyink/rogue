@@ -103,4 +103,19 @@ pub fn build(b: *std.Build) void {
     });
     const v3_bench_step = b.step("v3-bench", "Run v3 benchmarks");
     v3_bench_step.dependOn(&b.addRunArtifact(v3_bench).step);
+
+    // The v3 core is what ships to the browser as wasm, so compile the same
+    // test corpus for wasm32 too: a target-specific error (a `usize` cast, a
+    // `std.posix` call) must fail here, not when the ABI lands. Running it
+    // needs a WASI runtime; `zig build test-wasm-run` does that when one exists.
+    const wasm_test_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
+    const v3_wasm_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("crdt/v3/root.zig"),
+            .target = wasm_test_target,
+            .optimize = optimize,
+        }),
+    });
+    const v3_wasm_step = b.step("test-wasm", "Compile the v3 tests for wasm32-wasi");
+    v3_wasm_step.dependOn(&v3_wasm_tests.step);
 }
