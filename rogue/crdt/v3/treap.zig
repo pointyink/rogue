@@ -256,6 +256,15 @@ pub const Treap = struct {
         }
     }
 
+    /// Remove `count` consecutive nodes starting at total index `start`.
+    /// The removed slots are detached; the caller owns their storage.
+    pub fn removeRange(self: *Treap, start: u32, count: u32) void {
+        if (count == 0) return;
+        const parts = self.split(self.root, start);
+        const rest = self.split(parts[1], count);
+        self.root = self.merge(parts[0], rest[1]);
+    }
+
     pub fn totalLength(self: *Treap) u32 {
         return self.size[self.root];
     }

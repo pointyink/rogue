@@ -64,6 +64,11 @@ pub const Op = union(enum) {
     }
 };
 
+pub const VisUndo = struct { slot: u32, vis: u8, rank: u32, seq: u32, rep: u16 };
+pub const InsertRec = struct { op: InsertOp, first_slot: u32 };
+pub const VisRec = struct { op: VisOp, undo: []VisUndo };
+pub const Applied = union(enum) { insert: InsertRec, vis: VisRec };
+
 fn nextPow2(n: u32) u32 {
     var p: u32 = 16;
     while (p < n) p *= 2;
@@ -125,6 +130,9 @@ pub const Doc = struct {
     h_count: u32 = 0,
     applied_rank: std.AutoHashMapUnmanaged(u64, u32),
     frontier: std.AutoHashMapUnmanaged(u64, Frontier),
+    /// Applied events in application order, with the undo data `revertTail`
+    /// needs. The clock is deliberately not rewound.
+    applied_log: std.ArrayListUnmanaged(Applied),
 
     pub fn init(allocator: std.mem.Allocator, replica: u16, cap: u32) !Doc {
         const c = nextPow2(@max(cap, 64));
@@ -190,6 +198,7 @@ pub const Doc = struct {
             .h_val = h_val,
             .applied_rank = .empty,
             .frontier = .empty,
+            .applied_log = .empty,
         };
     }
 
@@ -207,6 +216,13 @@ pub const Doc = struct {
         a.free(self.h_seq);
         a.free(self.h_rep);
         a.free(self.h_val);
+        for (self.applied_log.items) |rec| {
+            switch (rec) {
+                .insert => {},
+                .vis => |v| a.free(v.undo),
+            }
+        }
+        self.applied_log.deinit(a);
         self.applied_rank.deinit(a);
         self.frontier.deinit(a);
     }
@@ -428,10 +444,15 @@ pub const Doc = struct {
         for (op.deps()) |dep| {
             if (!self.applied_rank.contains(dep.key())) return error.MissingDep;
         }
+        try self.applied_log.ensureUnusedCapacity(self.allocator, 1);
         switch (op) {
-            .insert => |o| try self.applyInsert(o),
-            .hide => |o| try self.applyVis(o, 0),
-            .show => |o| try self.applyVis(o, 1),
+            .insert => |o| {
+                const first_slot = self.len + 1;
+                try self.applyInsert(o);
+                self.applied_log.appendAssumeCapacity(.{ .insert = .{ .op = o, .first_slot = first_slot } });
+            },
+            .hide => |o| try self.applyVisRecorded(o, 0),
+            .show => |o| try self.applyVisRecorded(o, 1),
         }
         const op_id = op.id();
         try self.applied_rank.put(self.allocator, op_id.key(), op.rank());
@@ -495,6 +516,99 @@ pub const Doc = struct {
                     self.treap.updateVis(slot);
                 }
             }
+        }
+    }
+
+    fn applyVisRecorded(self: *Doc, op: VisOp, visible: u8) !void {
+        var total: usize = 0;
+        for (op.targets) |t| total += t.len;
+        const undo = try self.allocator.alloc(VisUndo, total);
+        errdefer self.allocator.free(undo);
+        var u: usize = 0;
+        for (op.targets) |t| {
+            var i: u32 = 0;
+            while (i < t.len) : (i += 1) {
+                const slot = self.slotOf(t.id.replica, t.id.seq + i);
+                if (slot == 0) return error.MissingTarget;
+                undo[u] = .{
+                    .slot = slot,
+                    .vis = self.vis[slot],
+                    .rank = self.vis_rank[slot],
+                    .seq = self.vis_seq[slot],
+                    .rep = self.vis_rep[slot],
+                };
+                u += 1;
+            }
+        }
+        try self.applyVis(op, visible);
+        self.applied_log.appendAssumeCapacity(.{ .vis = .{ .op = op, .undo = undo } });
+    }
+
+    /// Destructively un-apply the last `count` applied events. Mirrors the v2
+    /// `revertTail`: the caller drives the ordered replay; this only moves state.
+    pub fn revertTail(self: *Doc, count: u32) u32 {
+        const k: usize = @min(@as(usize, count), self.applied_log.items.len);
+        var removed: u32 = 0;
+        while (removed < k) : (removed += 1) {
+            const i = self.applied_log.items.len - 1;
+            const rec = self.applied_log.items[i];
+            self.applied_log.items.len = i;
+            switch (rec) {
+                .insert => |r| self.revertInsert(r),
+                .vis => |r| {
+                    self.revertVis(r);
+                    self.allocator.free(r.undo);
+                },
+            }
+        }
+        return removed;
+    }
+
+    fn revertInsert(self: *Doc, rec: InsertRec) void {
+        const n: u32 = @intCast(rec.op.text.len);
+        const first = rec.first_slot;
+        // Any later op has already been reverted, so this run is the last slots.
+        std.debug.assert(n > 0 and first + n - 1 == self.len);
+        const idx = self.treap.indexOf(first);
+        self.treap.removeRange(idx, n);
+        self.len = first - 1;
+        self.rebuildHash();
+        _ = self.applied_rank.remove(rec.op.id.key());
+        self.restoreFrontier(rec.op.depsSlice(), rec.op.id);
+    }
+
+    fn revertVis(self: *Doc, rec: VisRec) void {
+        for (rec.undo) |u| {
+            self.vis[u.slot] = u.vis;
+            self.vis_rank[u.slot] = u.rank;
+            self.vis_seq[u.slot] = u.seq;
+            self.vis_rep[u.slot] = u.rep;
+            self.treap.updateVis(u.slot);
+        }
+        _ = self.applied_rank.remove(rec.op.id.key());
+        self.restoreFrontier(rec.op.depsSlice(), rec.op.id);
+    }
+
+    fn restoreFrontier(self: *Doc, deps: []const EventId, removed_id: EventId) void {
+        _ = self.frontier.remove(removed_id.key());
+        for (deps) |dep| {
+            const rank = self.applied_rank.get(dep.key()) orelse continue;
+            self.frontier.put(self.allocator, dep.key(), .{
+                .replica = dep.replica,
+                .seq = dep.seq,
+                .rank = rank,
+            }) catch {};
+        }
+    }
+
+    fn rebuildHash(self: *Doc) void {
+        @memset(self.h_seq, 0);
+        @memset(self.h_rep, 0);
+        @memset(self.h_val, 0);
+        self.h_count = 0;
+        var slot: u32 = 1;
+        while (slot <= self.len) : (slot += 1) {
+            self.hashPut(self.replica_of[slot], self.seq_of[slot], slot);
         }
     }
 
@@ -883,4 +997,51 @@ test "serialized tiebreak is (rank, replica, seq)" {
     try doc.apply(.{ .hide = hide_op });
     try doc.apply(.{ .show = show_op });
     try expectRender(&doc, "abc");
+}
+
+test "revertTail undoes inserts, hides and shows" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
+    const b = doc.idAt(1) orelse return error.NoB;
+    var hide_buf: [8]Target = undefined;
+    _ = try doc.localHide(1, 1, &hide_buf);
+    try expectRender(&doc, "ac");
+    _ = try doc.localShow(&[_]Target{.{ .id = b, .len = 1 }});
+    try expectRender(&doc, "abc");
+
+    try std.testing.expectEqual(@as(u32, 1), doc.revertTail(1)); // show
+    try expectRender(&doc, "ac");
+    try std.testing.expectEqual(@as(u32, 1), doc.revertTail(1)); // hide
+    try expectRender(&doc, "abc");
+    try std.testing.expectEqual(@as(u32, 1), doc.revertTail(1)); // insert
+    try expectRender(&doc, "");
+    try std.testing.expectEqual(@as(u32, 0), doc.totalLength());
+    try std.testing.expectEqual(@as(u32, 0), doc.revertTail(5));
+}
+
+test "revertTail restores the frontier and allows re-apply" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const a = try doc.localInsert(0, &[_]u16{'a'});
+    try std.testing.expectEqual(@as(u32, 1), doc.revertTail(1));
+    try std.testing.expectEqual(@as(u32, 0), doc.visibleLength());
+    try doc.apply(.{ .insert = a });
+    try expectRender(&doc, "a");
+}
+
+test "revert restores deps for the next local op" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const a = try doc.localInsert(0, &[_]u16{'a'});
+    _ = try doc.localInsert(1, &[_]u16{'b'});
+    try std.testing.expectEqual(@as(u32, 1), doc.revertTail(1));
+
+    const c = try doc.localInsert(1, &[_]u16{'c'});
+    try std.testing.expectEqual(@as(u16, 1), c.id.replica);
+    try std.testing.expectEqual(@as(u32, 3), c.id.seq); // the clock is not rewound
+    try std.testing.expectEqual(@as(u32, 2), c.rank);
+    try std.testing.expectEqual(@as(u8, 1), c.deps_len);
+    try std.testing.expect(c.deps[0].eql(a.id));
+    try expectRender(&doc, "ac");
 }
