@@ -1,0 +1,657 @@
+const std = @import("std");
+const ids = @import("ids.zig");
+const Treap = @import("treap.zig").Treap;
+
+pub const EventId = ids.EventId;
+pub const MAX_DEPS = 16;
+
+pub const Target = struct { id: EventId, len: u32 };
+
+pub const InsertOp = struct {
+    id: EventId,
+    deps: [MAX_DEPS]EventId = undefined,
+    deps_len: u8 = 0,
+    rank: u32,
+    anchor: ?EventId,
+    text: []const u16,
+
+    pub fn depsSlice(self: *const InsertOp) []const EventId {
+        return self.deps[0..self.deps_len];
+    }
+};
+
+pub const VisOp = struct {
+    id: EventId,
+    deps: [MAX_DEPS]EventId = undefined,
+    deps_len: u8 = 0,
+    rank: u32,
+    targets: []const Target,
+
+    pub fn depsSlice(self: *const VisOp) []const EventId {
+        return self.deps[0..self.deps_len];
+    }
+};
+
+pub const Op = union(enum) {
+    insert: InsertOp,
+    hide: VisOp,
+    show: VisOp,
+
+    pub fn id(self: Op) EventId {
+        return switch (self) {
+            .insert => |o| o.id,
+            .hide => |o| o.id,
+            .show => |o| o.id,
+        };
+    }
+
+    pub fn rank(self: Op) u32 {
+        return switch (self) {
+            .insert => |o| o.rank,
+            .hide => |o| o.rank,
+            .show => |o| o.rank,
+        };
+    }
+
+    pub fn deps(self: Op) []const EventId {
+        return switch (self) {
+            .insert => |o| o.depsSlice(),
+            .hide => |o| o.depsSlice(),
+            .show => |o| o.depsSlice(),
+        };
+    }
+};
+
+fn nextPow2(n: u32) u32 {
+    var p: u32 = 16;
+    while (p < n) p *= 2;
+    return p;
+}
+
+/// v3 document: a flat sequence of (id, char, rank, vis) nodes in parallel
+/// arrays, plus the event graph's frontier. The treap owns order/size/visible
+/// counts; this struct owns the data. Separate from the v2 `crdt/` modules.
+pub const Doc = struct {
+    allocator: std.mem.Allocator,
+    replica: u16,
+    next_seq: u32 = 1,
+    cap: u32,
+    len: u32 = 0,
+    replica_of: []u16,
+    seq_of: []u32,
+    rank_of: []u32,
+    ch: []u16,
+    vis: []u8,
+    vis_rank: []u32,
+    vis_seq: []u32,
+    vis_rep: []u16,
+    treap: Treap,
+    hash_cap: u32,
+    h_seq: []u32,
+    h_rep: []u16,
+    h_val: []u32,
+    h_count: u32 = 0,
+    applied_rank: std.AutoHashMapUnmanaged(u64, u32),
+    frontier: std.AutoHashMapUnmanaged(u64, Frontier),
+
+    pub const Frontier = struct { replica: u16, seq: u32, rank: u32 };
+
+    pub fn init(allocator: std.mem.Allocator, replica: u16, cap: u32) !Doc {
+        const c = nextPow2(@max(cap, 64));
+        const replica_of = try allocator.alloc(u16, c);
+        const seq_of = try allocator.alloc(u32, c);
+        const rank_of = try allocator.alloc(u32, c);
+        const ch = try allocator.alloc(u16, c);
+        const vis = try allocator.alloc(u8, c);
+        const vis_rank = try allocator.alloc(u32, c);
+        const vis_seq = try allocator.alloc(u32, c);
+        const vis_rep = try allocator.alloc(u16, c);
+        errdefer {
+            allocator.free(replica_of);
+            allocator.free(seq_of);
+            allocator.free(rank_of);
+            allocator.free(ch);
+            allocator.free(vis);
+            allocator.free(vis_rank);
+            allocator.free(vis_seq);
+            allocator.free(vis_rep);
+        }
+        @memset(replica_of, 0);
+        @memset(seq_of, 0);
+        @memset(rank_of, 0);
+        @memset(ch, 0);
+        @memset(vis, 0);
+        @memset(vis_rank, 0);
+        @memset(vis_seq, 0);
+        @memset(vis_rep, 0);
+
+        var treap = try Treap.init(allocator, c, vis);
+        errdefer treap.deinit();
+
+        const hash_cap = nextPow2(c * 2);
+        const h_seq = try allocator.alloc(u32, hash_cap);
+        const h_rep = try allocator.alloc(u16, hash_cap);
+        const h_val = try allocator.alloc(u32, hash_cap);
+        errdefer {
+            allocator.free(h_seq);
+            allocator.free(h_rep);
+            allocator.free(h_val);
+        }
+        @memset(h_seq, 0);
+        @memset(h_rep, 0);
+        @memset(h_val, 0);
+
+        return .{
+            .allocator = allocator,
+            .replica = replica,
+            .cap = c,
+            .replica_of = replica_of,
+            .seq_of = seq_of,
+            .rank_of = rank_of,
+            .ch = ch,
+            .vis = vis,
+            .vis_rank = vis_rank,
+            .vis_seq = vis_seq,
+            .vis_rep = vis_rep,
+            .treap = treap,
+            .hash_cap = hash_cap,
+            .h_seq = h_seq,
+            .h_rep = h_rep,
+            .h_val = h_val,
+            .applied_rank = .empty,
+            .frontier = .empty,
+        };
+    }
+
+    pub fn deinit(self: *Doc) void {
+        const a = self.allocator;
+        a.free(self.replica_of);
+        a.free(self.seq_of);
+        a.free(self.rank_of);
+        a.free(self.ch);
+        a.free(self.vis);
+        a.free(self.vis_rank);
+        a.free(self.vis_seq);
+        a.free(self.vis_rep);
+        self.treap.deinit();
+        a.free(self.h_seq);
+        a.free(self.h_rep);
+        a.free(self.h_val);
+        self.applied_rank.deinit(a);
+        self.frontier.deinit(a);
+    }
+
+    // ── flat id index ───────────────────────────────────────────────────────
+
+    fn hashGet(self: *Doc, rep: u16, seq: u32) u32 {
+        const mask = self.hash_cap - 1;
+        var i: u32 = (seq *% 2654435761) ^ (@as(u32, rep) *% 97);
+        i &= mask;
+        while (true) {
+            const v = self.h_val[i];
+            if (v == 0) return 0;
+            if (self.h_rep[i] == rep and self.h_seq[i] == seq) return v;
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn hashGrow(self: *Doc) !void {
+        const cap = nextPow2(self.hash_cap * 2);
+        const seq = try self.allocator.alloc(u32, cap);
+        const rep = try self.allocator.alloc(u16, cap);
+        const val = try self.allocator.alloc(u32, cap);
+        @memset(seq, 0);
+        @memset(rep, 0);
+        @memset(val, 0);
+        const mask = cap - 1;
+        var slot: u32 = 1;
+        while (slot <= self.len) : (slot += 1) {
+            const r = self.replica_of[slot];
+            const q = self.seq_of[slot];
+            var i: u32 = (q *% 2654435761) ^ (@as(u32, r) *% 97);
+            i &= mask;
+            while (val[i] != 0) i = (i + 1) & mask;
+            val[i] = slot;
+            rep[i] = r;
+            seq[i] = q;
+        }
+        self.allocator.free(self.h_seq);
+        self.allocator.free(self.h_rep);
+        self.allocator.free(self.h_val);
+        self.hash_cap = cap;
+        self.h_seq = seq;
+        self.h_rep = rep;
+        self.h_val = val;
+    }
+
+    fn hashPut(self: *Doc, rep: u16, seq: u32, slot: u32) void {
+        const mask = self.hash_cap - 1;
+        var i: u32 = (seq *% 2654435761) ^ (@as(u32, rep) *% 97);
+        i &= mask;
+        while (true) {
+            const v = self.h_val[i];
+            if (v == 0) {
+                self.h_val[i] = slot;
+                self.h_rep[i] = rep;
+                self.h_seq[i] = seq;
+                self.h_count += 1;
+                return;
+            }
+            if (self.h_rep[i] == rep and self.h_seq[i] == seq) {
+                self.h_val[i] = slot;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    pub fn slotOf(self: *Doc, rep: u16, seq: u32) u32 {
+        return self.hashGet(rep, seq);
+    }
+
+    pub fn idOf(self: *Doc, slot: u32) EventId {
+        return .{ .replica = self.replica_of[slot], .seq = self.seq_of[slot] };
+    }
+
+    fn grow(self: *Doc, new_cap: u32) !void {
+        const a = self.allocator;
+        self.replica_of = try a.realloc(self.replica_of, new_cap);
+        self.seq_of = try a.realloc(self.seq_of, new_cap);
+        self.rank_of = try a.realloc(self.rank_of, new_cap);
+        self.ch = try a.realloc(self.ch, new_cap);
+        self.vis = try a.realloc(self.vis, new_cap);
+        self.vis_rank = try a.realloc(self.vis_rank, new_cap);
+        self.vis_seq = try a.realloc(self.vis_seq, new_cap);
+        self.vis_rep = try a.realloc(self.vis_rep, new_cap);
+        const old_cap: usize = @intCast(self.cap);
+        @memset(self.replica_of[old_cap..], 0);
+        @memset(self.seq_of[old_cap..], 0);
+        @memset(self.rank_of[old_cap..], 0);
+        @memset(self.ch[old_cap..], 0);
+        @memset(self.vis[old_cap..], 0);
+        @memset(self.vis_rank[old_cap..], 0);
+        @memset(self.vis_seq[old_cap..], 0);
+        @memset(self.vis_rep[old_cap..], 0);
+        try self.treap.grow(new_cap);
+        self.treap.setVis(self.vis);
+        self.cap = new_cap;
+    }
+
+    fn allocSlot(self: *Doc, rep: u16, seq: u32, rank: u32, c: u16, visible: u8) !u32 {
+        if (self.len + 1 >= self.cap) try self.grow(self.cap * 2);
+        if (self.h_count * 10 >= self.hash_cap * 7) try self.hashGrow();
+        const slot = self.len + 1;
+        self.len = slot;
+        self.replica_of[slot] = rep;
+        self.seq_of[slot] = seq;
+        self.rank_of[slot] = rank;
+        self.ch[slot] = c;
+        self.vis[slot] = visible;
+        self.vis_rank[slot] = 0;
+        self.vis_seq[slot] = 0;
+        self.vis_rep[slot] = 0;
+        self.treap.attach(slot);
+        self.hashPut(rep, seq, slot);
+        return slot;
+    }
+
+    // ── local edits ─────────────────────────────────────────────────────────
+
+    fn frontierDeps(self: *Doc, out: *[MAX_DEPS]EventId) ![]const EventId {
+        var n: usize = 0;
+        var it = self.frontier.valueIterator();
+        while (it.next()) |v| {
+            if (n >= MAX_DEPS) return error.TooManyDeps;
+            out[n] = .{ .replica = v.replica, .seq = v.seq };
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    fn frontierRank(self: *Doc) u32 {
+        var max: u32 = 0;
+        var it = self.frontier.valueIterator();
+        while (it.next()) |v| max = @max(max, v.rank);
+        return max + 1;
+    }
+
+    pub fn localInsert(self: *Doc, vis_index: u32, text: []const u16) !InsertOp {
+        if (text.len == 0) return error.EmptyInsert;
+        if (vis_index > self.treap.visibleLength()) return error.OutOfBounds;
+        const anchor_slot = if (vis_index > 0) self.treap.visAt(vis_index - 1) else 0;
+        var deps_buf: [MAX_DEPS]EventId = undefined;
+        const deps = try self.frontierDeps(&deps_buf);
+        var op = InsertOp{
+            .id = .{ .replica = self.replica, .seq = self.next_seq },
+            .rank = self.frontierRank(),
+            .anchor = if (anchor_slot != 0) self.idOf(anchor_slot) else null,
+            .text = text,
+        };
+        @memcpy(op.deps[0..deps.len], deps);
+        op.deps_len = @intCast(deps.len);
+        self.next_seq += @intCast(text.len);
+        try self.apply(.{ .insert = op });
+        return op;
+    }
+
+    pub fn localHide(self: *Doc, vis_index: u32, len: u32, targets_out: []Target) !VisOp {
+        if (len == 0) return error.EmptyHide;
+        var n: usize = 0;
+        var i: u32 = 0;
+        while (i < len) : (i += 1) {
+            const slot = self.treap.visAt(vis_index + i);
+            if (slot == 0) return error.OutOfBounds;
+            const id = self.idOf(slot);
+            if (n > 0 and targets_out[n - 1].id.replica == id.replica and
+                targets_out[n - 1].id.seq + targets_out[n - 1].len == id.seq)
+            {
+                targets_out[n - 1].len += 1;
+            } else {
+                if (n >= targets_out.len) return error.TooManyTargets;
+                targets_out[n] = .{ .id = id, .len = 1 };
+                n += 1;
+            }
+        }
+        return self.pushVisibility(.hide, targets_out[0..n]);
+    }
+
+    pub fn localHideTargets(self: *Doc, targets: []const Target) !VisOp {
+        return self.pushVisibility(.hide, targets);
+    }
+
+    pub fn localShow(self: *Doc, targets: []const Target) !VisOp {
+        return self.pushVisibility(.show, targets);
+    }
+
+    fn pushVisibility(self: *Doc, kind: enum { hide, show }, targets: []const Target) !VisOp {
+        var deps_buf: [MAX_DEPS]EventId = undefined;
+        const deps = try self.frontierDeps(&deps_buf);
+        var op = VisOp{
+            .id = .{ .replica = self.replica, .seq = self.next_seq },
+            .rank = self.frontierRank(),
+            .targets = targets,
+        };
+        self.next_seq += 1;
+        @memcpy(op.deps[0..deps.len], deps);
+        op.deps_len = @intCast(deps.len);
+        const tagged: Op = switch (kind) {
+            .hide => .{ .hide = op },
+            .show => .{ .show = op },
+        };
+        try self.apply(tagged);
+        return op;
+    }
+
+    // ── apply ──────────────────────────────────────────────────────────────
+
+    pub fn apply(self: *Doc, op: Op) !void {
+        for (op.deps()) |dep| {
+            if (!self.applied_rank.contains(dep.key())) return error.MissingDep;
+        }
+        switch (op) {
+            .insert => |o| try self.applyInsert(o),
+            .hide => |o| try self.applyVis(o, 0),
+            .show => |o| try self.applyVis(o, 1),
+        }
+        const op_id = op.id();
+        try self.applied_rank.put(self.allocator, op_id.key(), op.rank());
+        for (op.deps()) |dep| _ = self.frontier.remove(dep.key());
+        try self.frontier.put(self.allocator, op_id.key(), .{
+            .replica = op_id.replica,
+            .seq = op_id.seq,
+            .rank = op.rank(),
+        });
+    }
+
+    fn applyInsert(self: *Doc, op: InsertOp) !void {
+        const anchor_slot = if (op.anchor) |a| self.slotOf(a.replica, a.seq) else 0;
+        if (op.anchor != null and anchor_slot == 0) return error.MissingAnchor;
+        var cur = if (anchor_slot != 0) self.treap.next(anchor_slot) else self.treap.first();
+        while (cur != 0) {
+            const ord = ids.compare(
+                self.rank_of[cur],
+                self.seq_of[cur],
+                self.replica_of[cur],
+                op.rank,
+                op.id.seq,
+                op.id.replica,
+            );
+            if (ord != .gt) break;
+            cur = self.treap.next(cur);
+        }
+        var pred = if (cur != 0) self.treap.prev(cur) else self.treap.last();
+        for (op.text, 0..) |c, i| {
+            const slot = try self.allocSlot(
+                op.id.replica,
+                op.id.seq + @as(u32, @intCast(i)),
+                op.rank,
+                c,
+                1,
+            );
+            self.treap.insertAfter(pred, slot);
+            pred = slot;
+        }
+    }
+
+    fn applyVis(self: *Doc, op: VisOp, visible: u8) !void {
+        for (op.targets) |target| {
+            var i: u32 = 0;
+            while (i < target.len) : (i += 1) {
+                const slot = self.slotOf(target.id.replica, target.id.seq + i);
+                if (slot == 0) return error.MissingTarget;
+                const ord = ids.compare(
+                    op.rank,
+                    op.id.seq,
+                    op.id.replica,
+                    self.vis_rank[slot],
+                    self.vis_seq[slot],
+                    self.vis_rep[slot],
+                );
+                if (ord == .gt) {
+                    self.vis[slot] = visible;
+                    self.vis_rank[slot] = op.rank;
+                    self.vis_seq[slot] = op.id.seq;
+                    self.vis_rep[slot] = op.id.replica;
+                    self.treap.updateVis(slot);
+                }
+            }
+        }
+    }
+
+    // ── reads ──────────────────────────────────────────────────────────────
+
+    pub fn visibleLength(self: *Doc) u32 {
+        return self.treap.visibleLength();
+    }
+
+    pub fn totalLength(self: *Doc) u32 {
+        return self.treap.totalLength();
+    }
+
+    pub fn idAt(self: *Doc, vis_index: u32) ?EventId {
+        const slot = self.treap.visAt(vis_index);
+        return if (slot == 0) null else self.idOf(slot);
+    }
+
+    pub fn renderAlloc(self: *Doc, allocator: std.mem.Allocator) ![]u16 {
+        var out = std.ArrayListUnmanaged(u16).empty;
+        errdefer out.deinit(allocator);
+        var s = self.treap.first();
+        while (s != 0) {
+            if (self.vis[s] != 0) try out.append(allocator, self.ch[s]);
+            s = self.treap.next(s);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+};
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+fn expectRender(doc: *Doc, expected: []const u8) !void {
+    const got = try doc.renderAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(got);
+    var exp: [256]u16 = undefined;
+    for (expected, 0..) |c, i| exp[i] = c;
+    try std.testing.expectEqualSlices(u16, exp[0..expected.len], got);
+}
+
+test "inserts and renders at the right positions" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b' });
+    try expectRender(&doc, "ab");
+    _ = try doc.localInsert(1, &[_]u16{'x'});
+    try expectRender(&doc, "axb");
+    _ = try doc.localInsert(0, &[_]u16{'z'});
+    try expectRender(&doc, "zaxb");
+
+    const at0 = doc.idAt(0) orelse return error.NoId;
+    try std.testing.expectEqual(@as(u32, 4), at0.seq);
+    try std.testing.expectEqual(@as(u32, 4), doc.visibleLength());
+}
+
+test "hide and show are LWW and reversible" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
+    const b = doc.idAt(1) orelse return error.NoB;
+
+    var hide_buf: [8]Target = undefined;
+    _ = try doc.localHide(1, 1, &hide_buf);
+    try expectRender(&doc, "ac");
+
+    _ = try doc.localShow(&[_]Target{.{ .id = b, .len = 1 }});
+    try expectRender(&doc, "abc");
+}
+
+test "concurrent inserts at the same anchor converge" {
+    var base = try Doc.init(std.testing.allocator, 1, 64);
+    defer base.deinit();
+    const base_op = try base.localInsert(0, &[_]u16{'a'});
+
+    var a = try Doc.init(std.testing.allocator, 2, 64);
+    defer a.deinit();
+    var b = try Doc.init(std.testing.allocator, 3, 64);
+    defer b.deinit();
+    try a.apply(.{ .insert = base_op });
+    try b.apply(.{ .insert = base_op });
+
+    const oa = try a.localInsert(1, &[_]u16{'X'});
+    const ob = try b.localInsert(1, &[_]u16{'Y'});
+    try a.apply(.{ .insert = ob });
+    try b.apply(.{ .insert = oa });
+
+    try expectRender(&a, "aYX");
+    try expectRender(&b, "aYX");
+}
+
+test "concurrent show/hide converge by key" {
+    var base = try Doc.init(std.testing.allocator, 1, 64);
+    defer base.deinit();
+    const ins = try base.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
+    const b = base.idAt(1) orelse return error.NoB;
+    var hide_buf: [8]Target = undefined;
+    const hide = try base.localHide(1, 1, &hide_buf);
+
+    var a = try Doc.init(std.testing.allocator, 2, 64);
+    defer a.deinit();
+    var bb = try Doc.init(std.testing.allocator, 3, 64);
+    defer bb.deinit();
+    try a.apply(.{ .insert = ins });
+    try a.apply(.{ .hide = hide });
+    try bb.apply(.{ .insert = ins });
+    try bb.apply(.{ .hide = hide });
+
+    const show = try a.localShow(&[_]Target{.{ .id = b, .len = 1 }});
+    const hide2 = try bb.localHideTargets(&[_]Target{.{ .id = b, .len = 1 }});
+    try a.apply(.{ .hide = hide2 });
+    try bb.apply(.{ .show = show });
+
+    try expectRender(&a, "ac");
+    try expectRender(&bb, "ac");
+}
+
+test "random concurrent histories converge" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var seed: u64 = 1;
+    while (seed <= 20) : (seed += 1) {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rnd = prng.random();
+
+        var base_doc = try Doc.init(std.testing.allocator, 1, 64);
+        const base_text = [_]u16{ 'b', 'a', 's', 'e' };
+        const base_op = try base_doc.localInsert(0, &base_text);
+        base_doc.deinit();
+
+        var ops = std.ArrayListUnmanaged(Op).empty;
+        defer ops.deinit(aa);
+
+        var r: u16 = 0;
+        while (r < 4) : (r += 1) {
+            var doc = try Doc.init(std.testing.allocator, 10 + r, 64);
+            defer doc.deinit();
+            try doc.apply(.{ .insert = base_op });
+
+            var m: u32 = 0;
+            while (m < 6) : (m += 1) {
+                const vis_len = doc.visibleLength();
+                if (vis_len == 0 or (rnd.uintLessThan(u32, 100) < 70)) {
+                    const n: usize = 1 + rnd.uintLessThan(usize, 2);
+                    const text = try aa.alloc(u16, n);
+                    for (text) |*c| c.* = 'a' + @as(u16, @intCast(rnd.uintLessThan(u8, 26)));
+                    const idx = rnd.uintLessThan(u32, vis_len + 1);
+                    const op = try doc.localInsert(idx, text);
+                    try ops.append(aa, .{ .insert = op });
+                } else {
+                    const targets = try aa.alloc(Target, 16);
+                    const idx = rnd.uintLessThan(u32, vis_len);
+                    const max_len = @min(@as(u32, 3), vis_len - idx);
+                    const len = 1 + rnd.uintLessThan(u32, max_len);
+                    const op = try doc.localHide(idx, len, targets);
+                    try ops.append(aa, .{ .hide = op });
+                }
+            }
+        }
+
+        var results = std.ArrayListUnmanaged([]u16).empty;
+        defer results.deinit(aa);
+
+        var pass: u32 = 0;
+        while (pass < 4) : (pass += 1) {
+            var fresh = try Doc.init(std.testing.allocator, 99, 64);
+            defer fresh.deinit();
+            try fresh.apply(.{ .insert = base_op });
+
+            const ordered = try aa.dupe(Op, ops.items);
+            std.sort.pdq(Op, ordered, {}, struct {
+                fn lt(_: void, x: Op, y: Op) bool {
+                    return x.rank() < y.rank();
+                }
+            }.lt);
+
+            var start: usize = 0;
+            while (start < ordered.len) {
+                var end = start + 1;
+                while (end < ordered.len and ordered[end].rank() == ordered[start].rank()) end += 1;
+                var i = end;
+                while (i > start + 1) {
+                    i -= 1;
+                    const j = start + rnd.uintLessThan(usize, i - start + 1);
+                    std.mem.swap(Op, &ordered[i], &ordered[j]);
+                }
+                start = end;
+            }
+
+            for (ordered) |op| try fresh.apply(op);
+            try results.append(aa, try fresh.renderAlloc(aa));
+        }
+
+        for (results.items[1..]) |other| {
+            try std.testing.expectEqualSlices(u16, results.items[0], other);
+        }
+    }
+}

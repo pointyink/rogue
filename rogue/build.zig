@@ -81,4 +81,15 @@ pub fn build(b: *std.Build) void {
     });
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    // v3 lives in its own module (`crdt/v3/`), isolated from the v2 crdt.
+    const v3_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("crdt/v3/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    test_step.dependOn(&b.addRunArtifact(v3_tests).step);
 }
