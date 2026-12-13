@@ -8,6 +8,7 @@ const treap_mod = @import("treap.zig");
 const Doc = doc_mod.Doc;
 const EventId = ids.EventId;
 const Op = doc_mod.Op;
+const MultiOp = doc_mod.MultiOp;
 const Target = doc_mod.Target;
 const Frontier = doc_mod.Frontier;
 const Snapshot = doc_mod.Snapshot;
@@ -151,7 +152,7 @@ fn delayedNetwork(comptime n_replicas: usize, seed: u64, n_steps: usize) !void {
                 if (cursors[target][src] >= ops[src].items.len) continue;
                 if (rand.float(f32) >= speed[target][src]) continue;
                 const op = ops[src].items[cursors[target][src]];
-                _ = docs[target].apply(&.{op}) catch |err| switch (err) {
+                _ = docs[target].apply(MultiOp.one(&op)) catch |err| switch (err) {
                     error.MissingDep, error.MissingAnchor, error.MissingTarget => continue,
                     else => return err,
                 };
@@ -173,7 +174,7 @@ fn delayedNetwork(comptime n_replicas: usize, seed: u64, n_steps: usize) !void {
                 if (src == target) continue;
                 while (cursors[target][src] < ops[src].items.len) {
                     const op = ops[src].items[cursors[target][src]];
-                    _ = docs[target].apply(&.{op}) catch |err| switch (err) {
+                    _ = docs[target].apply(MultiOp.one(&op)) catch |err| switch (err) {
                         error.MissingDep, error.MissingAnchor, error.MissingTarget => break,
                         else => return err,
                     };
@@ -254,7 +255,7 @@ fn unapplyPrefix(seed: u64, n_steps: usize) !void {
 
     var fresh = try Doc.fromSnapshot(std.testing.allocator, &base, 3);
     defer fresh.deinit();
-    for (ops.items[0..keep]) |op| _ = try fresh.apply(&.{op});
+    for (ops.items[0..keep]) |op| _ = try fresh.apply(MultiOp.one(&op));
 
     const a = try doc.snapshotAlloc(aa);
     const b = try fresh.snapshotAlloc(aa);
@@ -327,7 +328,7 @@ fn codecRoundTrip(seed: u64, n_steps: usize) !void {
         const op = try randomLocalOp(aa, &author, &hidden, rand);
         const bytes = try codec.encode(aa, op);
         const view = try codec.decode(bytes);
-        _ = try remote.apply(&.{try opFromView(aa, view)});
+        _ = try remote.apply(MultiOp.one(&try opFromView(aa, view)));
     }
 
     const a = try author.snapshotAlloc(aa);

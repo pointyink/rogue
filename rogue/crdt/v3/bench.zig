@@ -1,5 +1,6 @@
 const std = @import("std");
 const doc_mod = @import("doc.zig");
+const MultiOp = doc_mod.MultiOp;
 const codec = @import("codec.zig");
 
 /// Same shapes as the v2 benchmarks (`crdt/rogue.zig`: 1M sequential inserts,
@@ -160,7 +161,7 @@ test "bench: v3 apply 1M from 8 replicas (merge path)" {
     while (i < per) : (i += 1) {
         // A slice of already-decoded ops is how the wire path calls apply; a
         // one-element literal would copy the 568-byte Op per iteration.
-        for (&root_ops) |*ops| _ = try hub.apply(ops.items[i .. i + 1]);
+        for (&root_ops) |*ops| _ = try hub.apply(MultiOp.init(ops.items[i .. i + 1]));
     }
     const ns = timer.read();
     std.debug.print("v3 apply 8x{d} from 8 replicas: {d}ms ({d} ns/op), frontier={d}, deps/op={d}\n", .{
