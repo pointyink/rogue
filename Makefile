@@ -70,7 +70,8 @@ wasm-v3:
 # Rebuild it from the Zig source and fail if the committed copy is stale.
 wasm-check:
 	cd rogue && npm run build:wasm
-	git diff --exit-code -- rogue/src/rogue.wasm.js filesync/rogue_u8.wasm
+	cd rogue && npm run build:wasm:v3
+	git diff --exit-code -- rogue/src/rogue.wasm.js rogue/src/v3/rogue.wasm.js filesync/rogue_u8.wasm
 
 # Publish smoke test: esbuild every package's entrypoints in dependency order.
 build-dist:
