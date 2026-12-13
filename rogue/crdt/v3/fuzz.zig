@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const ids = @import("ids.zig");
 const doc_mod = @import("doc.zig");
 const codec = @import("codec.zig");
+const treap_mod = @import("treap.zig");
 
 const Doc = doc_mod.Doc;
 const EventId = ids.EventId;
@@ -51,6 +52,38 @@ fn randomLocalOp(
 fn fullSweep() bool {
     if (builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return false;
     return std.posix.getenv("V3_FUZZ_FULL") != null;
+}
+
+const Subtree = struct { size: u32, vis: u32 };
+
+fn checkSubtree(t: *treap_mod.Treap, x: u32, parent: u32) !Subtree {
+    if (x == 0) return .{ .size = 0, .vis = 0 };
+    try std.testing.expectEqual(parent, t.nodes[x].parent);
+    const l = try checkSubtree(t, t.nodes[x].left, x);
+    const r = try checkSubtree(t, t.nodes[x].right, x);
+    const size = 1 + l.size + r.size;
+    const vis = l.vis + r.vis + t.vis[x];
+    try std.testing.expectEqual(size, t.nodes[x].size);
+    try std.testing.expectEqual(vis, t.nodes[x].vis_size);
+    return .{ .size = size, .vis = vis };
+}
+
+/// Recompute every treap aggregate and the cached rightmost slot from scratch.
+/// The snapshot comparison cannot see a wrong `vis_size`: per-node `vis` and
+/// document order stay correct, and placement is id-based, so a visible-count
+/// bug would only surface as a subtle mis-anchor.
+fn expectTreapConsistent(doc: *Doc) !void {
+    const t = &doc.treap;
+    if (t.root == 0) {
+        try std.testing.expectEqual(@as(u32, 0), t.lastSlot());
+        return;
+    }
+    const totals = try checkSubtree(t, t.root, 0);
+    try std.testing.expectEqual(doc.totalLength(), totals.size);
+    try std.testing.expectEqual(doc.visibleLength(), totals.vis);
+    var x = t.root;
+    while (t.nodes[x].right != 0) x = t.nodes[x].right;
+    try std.testing.expectEqual(x, t.lastSlot());
 }
 
 fn expectSnapshotsEq(a: *const Snapshot, b: *const Snapshot) !void {
@@ -166,6 +199,11 @@ fn delayedNetwork(comptime n_replicas: usize, seed: u64, n_steps: usize) !void {
         const got = try d.snapshotAlloc(aa);
         try expectSnapshotsEq(&base, &got);
     }
+    for (&docs) |*d| {
+        try expectTreapConsistent(d);
+        try std.testing.expectEqual(docs[0].visibleLength(), d.visibleLength());
+        try std.testing.expectEqual(docs[0].totalLength(), d.totalLength());
+    }
 }
 
 test "convergence: v3 delayed per-channel network (seed sweep)" {
@@ -221,6 +259,8 @@ fn unapplyPrefix(seed: u64, n_steps: usize) !void {
     const a = try doc.snapshotAlloc(aa);
     const b = try fresh.snapshotAlloc(aa);
     try expectSnapshotsEq(&a, &b);
+    try expectTreapConsistent(&doc);
+    try expectTreapConsistent(&fresh);
 }
 
 test "unapply(k) equals a fresh prefix replay (seed sweep)" {

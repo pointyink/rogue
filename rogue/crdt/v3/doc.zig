@@ -175,6 +175,10 @@ pub const Doc = struct {
     /// the first node, so an op can be placed after its anchor with no scan —
     /// which is every locally minted op.
     max_rank: u32 = 0,
+    /// Highest seq in a restored snapshot. `seqBound` uses `len + applied_log`
+    /// for a live doc, but a restored one has an empty log and can legitimately
+    /// hold vis events far past its char count.
+    restored_max_seq: u64 = 0,
     /// Applied events in application order, with the undo data `unapply`
     /// needs. The clock is deliberately not rewound.
     applied_log: std.ArrayListUnmanaged(Applied),
@@ -271,9 +275,15 @@ pub const Doc = struct {
 
     fn slabFor(self: *Doc, replica: u16) !u32 {
         if (self.hot_slab != 0 and self.hot_replica == replica) return self.hot_slab - 1;
-        const gop = try self.slab_ix.getOrPut(self.allocator, replica);
+        // Reserve both containers *before* either is mutated. `getOrPut` inserts
+        // the key with an undefined value, so a failure between it and the append
+        // used to leave a garbage slab index behind: the retry would see the key
+        // as found and index `slabs.items[garbage]`.
+        try self.slab_ix.ensureUnusedCapacity(self.allocator, 1);
+        try self.slabs.ensureUnusedCapacity(self.allocator, 1);
+        const gop = self.slab_ix.getOrPutAssumeCapacity(replica);
         if (!gop.found_existing) {
-            try self.slabs.append(self.allocator, .{});
+            self.slabs.appendAssumeCapacity(.{});
             gop.value_ptr.* = @intCast(self.slabs.items.len - 1);
         }
         const ix = gop.value_ptr.*;
@@ -286,9 +296,12 @@ pub const Doc = struct {
     /// replica's slab index. Grows geometrically so appends do not resize per
     /// op. The index is threaded through apply on purpose: looking it up again
     /// after a vis op would find the *target's* slab, not the author's.
+    fn seqBound(self: *const Doc) u64 {
+        return @max(@as(u64, self.len) + self.applied_log.items.len, self.restored_max_seq) + 1;
+    }
+
     fn ensureSeq(self: *Doc, replica: u16, seq: u32) !u32 {
-        const applied = @as(u64, self.len) + self.applied_log.items.len + 1;
-        if (@as(u64, seq) > applied + SEQ_WINDOW) return error.SeqOutOfRange;
+        if (@as(u64, seq) > self.seqBound() + SEQ_WINDOW) return error.SeqOutOfRange;
 
         const ix = try self.slabFor(replica);
         const slab = &self.slabs.items[ix];
@@ -561,10 +574,20 @@ pub const Doc = struct {
         var removed_buf: [MAX_DEPS]EventId = undefined;
         var removed_len: u8 = 0;
         for (deps) |dep| {
-            if (self.frontierContains(dep.key())) {
-                removed_buf[removed_len] = dep;
-                removed_len += 1;
+            if (!self.frontierContains(dep.key())) continue;
+            // Malformed input can repeat a dep. Counting it twice would make
+            // `removed_len` overstate the shrink, the capacity check below would
+            // pass, and `frontierPut` would then fail *after* the doc mutated.
+            var dup = false;
+            for (removed_buf[0..removed_len]) |seen| {
+                if (seen.key() == dep.key()) {
+                    dup = true;
+                    break;
+                }
             }
+            if (dup) continue;
+            removed_buf[removed_len] = dep;
+            removed_len += 1;
         }
         // Exact capacity check before mutating: the op replaces the heads it
         // depends on and adds itself, so nothing can fail halfway.
@@ -858,6 +881,15 @@ pub const Doc = struct {
         var doc = try Doc.init(allocator, replica, cap);
         errdefer doc.deinit();
 
+        // A restored doc has an empty applied log, so `len + log.len` would
+        // reject legitimate vis events that ran far past the char count. The
+        // snapshot's own highest seq is the floor any later op must exceed, and
+        // it has to be in place before the first `ensureSeq`.
+        var max_seq: u64 = 0;
+        for (snap.seq) |q| max_seq = @max(max_seq, q);
+        for (snap.version) |v| max_seq = @max(max_seq, v.seq);
+        doc.restored_max_seq = max_seq;
+
         try doc.reserveSlots(snap.rank.len);
         var i: usize = 0;
         while (i < snap.rank.len) : (i += 1) {
@@ -876,6 +908,7 @@ pub const Doc = struct {
         var max_rank: u32 = 0;
         for (snap.rank) |r| max_rank = @max(max_rank, r);
         doc.max_rank = max_rank;
+
         doc.next_seq = if (snap.author == replica) snap.next_seq else 1;
         return doc;
     }
@@ -1483,4 +1516,118 @@ test "a seq far ahead of the applied events is rejected, not allocated" {
     try std.testing.expectError(error.SeqOutOfRange, doc.apply(.{ .insert = op }));
     try expectRender(&doc, "a");
     try std.testing.expectEqual(@as(u32, 0), doc.slotOf(9, 1 << 24));
+}
+
+test "a failed apply leaves no garbage in the dense index" {
+    // `slabFor` used to `getOrPut` (which inserts the key with an undefined
+    // value) and then `slabs.append`. If the append failed, the index kept a
+    // garbage slab index; the retry treated it as found and indexed
+    // `slabs.items[garbage]`. The slab list is filled to capacity first so the
+    // new replica actually has to grow it.
+    var fail_index: usize = 0;
+    while (fail_index < 48) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        const a = fa.allocator();
+        var doc = try Doc.init(a, 1, 64);
+        defer doc.deinit();
+
+        const base = try doc.localInsert(0, &[_]u16{'a'});
+        var r: u16 = 20;
+        while (r < 28) : (r += 1) {
+            var op = InsertOp{
+                .id = .{ .replica = r, .seq = 1 },
+                .rank = 2,
+                .anchor = base.id,
+                .text = &[_]u16{'q'},
+            };
+            op.deps[0] = base.id;
+            op.deps_len = 1;
+            try doc.apply(.{ .insert = op });
+        }
+        const filled = doc.totalLength();
+
+        fa.fail_index = fail_index;
+        var op = InsertOp{
+            .id = .{ .replica = 99, .seq = 1 },
+            .rank = 2,
+            .anchor = base.id,
+            .text = &[_]u16{'x'},
+        };
+        op.deps[0] = base.id;
+        op.deps_len = 1;
+
+        doc.apply(.{ .insert = op }) catch {
+            // Retry with allocations working again: it must apply exactly once.
+            fa.fail_index = std.math.maxInt(usize);
+            try doc.apply(.{ .insert = op });
+            try std.testing.expectEqual(filled + 1, doc.totalLength());
+            try std.testing.expectEqual(filled + 1, doc.slotOf(99, 1));
+            try std.testing.expect(doc.isApplied(op.id));
+
+            var op2 = InsertOp{
+                .id = .{ .replica = 99, .seq = 2 },
+                .rank = 3,
+                .anchor = op.id,
+                .text = &[_]u16{'y'},
+            };
+            op2.deps[0] = op.id;
+            op2.deps_len = 1;
+            try doc.apply(.{ .insert = op2 });
+            try std.testing.expectEqual(filled + 2, doc.totalLength());
+            try std.testing.expectEqual(filled + 2, doc.slotOf(99, 2));
+        };
+    }
+}
+
+test "duplicate deps apply once and leave one frontier head" {
+    // Malformed input can repeat a dep. Counting it twice would overstate the
+    // frontier shrink; the op must still apply exactly once and leave a clean
+    // frontier that the next local op depends on.
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const base = try doc.localInsert(0, &[_]u16{'a'});
+
+    var op = InsertOp{
+        .id = .{ .replica = 9, .seq = 1 },
+        .rank = 2,
+        .anchor = base.id,
+        .text = &[_]u16{'x'},
+    };
+    op.deps[0] = base.id;
+    op.deps[1] = base.id;
+    op.deps[2] = base.id;
+    op.deps_len = 3;
+    try doc.apply(.{ .insert = op });
+
+    try std.testing.expectEqual(@as(u8, 1), doc.frontier_len);
+    try expectRender(&doc, "ax");
+    const next = try doc.localInsert(2, &[_]u16{'y'});
+    try std.testing.expectEqual(@as(u8, 1), next.deps_len);
+    try std.testing.expectEqual(@as(u16, 9), next.deps[0].replica);
+    try expectRender(&doc, "axy");
+}
+
+test "a snapshot whose version carries a far-ahead vis seq restores" {
+    // A restored doc has an empty applied log. Sizing the seq bound from
+    // `len + applied_log.len` therefore rejected legitimate visibility events
+    // that ran far past the char count, even though the same stream applies live.
+    // The snapshot's own highest seq is the floor any later op must exceed.
+    const a = std.testing.allocator;
+    var snap = Snapshot{
+        .allocator = a,
+        .author = 1,
+        .next_seq = 4,
+        .version = try a.dupe(Frontier, &[_]Frontier{.{ .replica = 9, .seq = 200_000, .rank = 50 }}),
+        .replica = try a.dupe(u16, &[_]u16{ 1, 1, 1 }),
+        .seq = try a.dupe(u32, &[_]u32{ 1, 2, 3 }),
+        .ch = try a.dupe(u16, &[_]u16{ 'a', 'b', 'c' }),
+        .rank = try a.dupe(u32, &[_]u32{ 1, 1, 1 }),
+        .vis = try a.dupe(u8, &[_]u8{ 1, 1, 1 }),
+    };
+    defer snap.deinit();
+
+    var restored = try Doc.fromSnapshot(a, &snap, 2);
+    defer restored.deinit();
+    try expectRender(&restored, "abc");
+    try std.testing.expect(restored.frontierContains((EventId{ .replica = 9, .seq = 200_000 }).key()));
 }
