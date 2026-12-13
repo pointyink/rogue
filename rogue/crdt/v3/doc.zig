@@ -130,7 +130,7 @@ pub const Doc = struct {
     h_count: u32 = 0,
     applied_rank: std.AutoHashMapUnmanaged(u64, u32),
     frontier: std.AutoHashMapUnmanaged(u64, Frontier),
-    /// Applied events in application order, with the undo data `revertTail`
+    /// Applied events in application order, with the undo data `unapply`
     /// needs. The clock is deliberately not rewound.
     applied_log: std.ArrayListUnmanaged(Applied),
 
@@ -544,19 +544,19 @@ pub const Doc = struct {
         self.applied_log.appendAssumeCapacity(.{ .vis = .{ .op = op, .undo = undo } });
     }
 
-    /// Destructively un-apply the last `count` applied events. Mirrors the v2
-    /// `revertTail`: the caller drives the ordered replay; this only moves state.
-    pub fn revertTail(self: *Doc, count: u32) u32 {
-        const k: usize = @min(@as(usize, count), self.applied_log.items.len);
+    /// Un-apply the last `n` applied events. This is the v2 `revertTail` shape:
+    /// the caller drives the ordered replay; this only moves state.
+    pub fn unapply(self: *Doc, n: u32) u32 {
+        const k: usize = @min(@as(usize, n), self.applied_log.items.len);
         var removed: u32 = 0;
         while (removed < k) : (removed += 1) {
             const i = self.applied_log.items.len - 1;
             const rec = self.applied_log.items[i];
             self.applied_log.items.len = i;
             switch (rec) {
-                .insert => |r| self.revertInsert(r),
+                .insert => |r| self.unapplyInsert(r),
                 .vis => |r| {
-                    self.revertVis(r);
+                    self.unapplyVis(r);
                     self.allocator.free(r.undo);
                 },
             }
@@ -564,7 +564,7 @@ pub const Doc = struct {
         return removed;
     }
 
-    fn revertInsert(self: *Doc, rec: InsertRec) void {
+    fn unapplyInsert(self: *Doc, rec: InsertRec) void {
         const n: u32 = @intCast(rec.op.text.len);
         const first = rec.first_slot;
         // Any later op has already been reverted, so this run is the last slots.
@@ -577,7 +577,7 @@ pub const Doc = struct {
         self.restoreFrontier(rec.op.depsSlice(), rec.op.id);
     }
 
-    fn revertVis(self: *Doc, rec: VisRec) void {
+    fn unapplyVis(self: *Doc, rec: VisRec) void {
         for (rec.undo) |u| {
             self.vis[u.slot] = u.vis;
             self.vis_rank[u.slot] = u.rank;
@@ -999,7 +999,7 @@ test "serialized tiebreak is (rank, replica, seq)" {
     try expectRender(&doc, "abc");
 }
 
-test "revertTail undoes inserts, hides and shows" {
+test "unapply undoes inserts, hides and shows" {
     var doc = try Doc.init(std.testing.allocator, 1, 64);
     defer doc.deinit();
     _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
@@ -1010,32 +1010,32 @@ test "revertTail undoes inserts, hides and shows" {
     _ = try doc.localShow(&[_]Target{.{ .id = b, .len = 1 }});
     try expectRender(&doc, "abc");
 
-    try std.testing.expectEqual(@as(u32, 1), doc.revertTail(1)); // show
+    try std.testing.expectEqual(@as(u32, 1), doc.unapply(1)); // show
     try expectRender(&doc, "ac");
-    try std.testing.expectEqual(@as(u32, 1), doc.revertTail(1)); // hide
+    try std.testing.expectEqual(@as(u32, 1), doc.unapply(1)); // hide
     try expectRender(&doc, "abc");
-    try std.testing.expectEqual(@as(u32, 1), doc.revertTail(1)); // insert
+    try std.testing.expectEqual(@as(u32, 1), doc.unapply(1)); // insert
     try expectRender(&doc, "");
     try std.testing.expectEqual(@as(u32, 0), doc.totalLength());
-    try std.testing.expectEqual(@as(u32, 0), doc.revertTail(5));
+    try std.testing.expectEqual(@as(u32, 0), doc.unapply(5));
 }
 
-test "revertTail restores the frontier and allows re-apply" {
+test "unapply restores the frontier and allows re-apply" {
     var doc = try Doc.init(std.testing.allocator, 1, 64);
     defer doc.deinit();
     const a = try doc.localInsert(0, &[_]u16{'a'});
-    try std.testing.expectEqual(@as(u32, 1), doc.revertTail(1));
+    try std.testing.expectEqual(@as(u32, 1), doc.unapply(1));
     try std.testing.expectEqual(@as(u32, 0), doc.visibleLength());
     try doc.apply(.{ .insert = a });
     try expectRender(&doc, "a");
 }
 
-test "revert restores deps for the next local op" {
+test "unapply restores deps for the next local op" {
     var doc = try Doc.init(std.testing.allocator, 1, 64);
     defer doc.deinit();
     const a = try doc.localInsert(0, &[_]u16{'a'});
     _ = try doc.localInsert(1, &[_]u16{'b'});
-    try std.testing.expectEqual(@as(u32, 1), doc.revertTail(1));
+    try std.testing.expectEqual(@as(u32, 1), doc.unapply(1));
 
     const c = try doc.localInsert(1, &[_]u16{'c'});
     try std.testing.expectEqual(@as(u16, 1), c.id.replica);
