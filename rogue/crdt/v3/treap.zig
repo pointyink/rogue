@@ -1,36 +1,3 @@
-/// Same all-or-nothing contract as `Doc.grow`: a failed grow leaves the
-/// treap on its old capacity, never a mix of old and new arrays.
-pub fn grow(self: *Treap, new_cap: u32) !void {
-    const a = self.allocator;
-    const n: usize = new_cap;
-    const left = try growSlab(u32, a, self.left, n);
-    errdefer a.free(left);
-    const right = try growSlab(u32, a, self.right, n);
-    errdefer a.free(right);
-    const parent = try growSlab(u32, a, self.parent, n);
-    errdefer a.free(parent);
-    const size = try growSlab(u32, a, self.size, n);
-    errdefer a.free(size);
-    const vis_size = try growSlab(u32, a, self.vis_size, n);
-    errdefer a.free(vis_size);
-    const prio = try growSlab(u32, a, self.prio, n);
-    errdefer a.free(prio);
-
-    a.free(self.left);
-    a.free(self.right);
-    a.free(self.parent);
-    a.free(self.size);
-    a.free(self.vis_size);
-    a.free(self.prio);
-    self.left = left;
-    self.right = right;
-    self.parent = parent;
-    self.size = size;
-    self.vis_size = vis_size;
-    self.prio = prio;
-    self.cap = new_cap;
-}
-
 const std = @import("std");
 
 /// Fresh slab, copy old contents, zero the tail.
@@ -62,6 +29,9 @@ pub const Treap = struct {
     prio: []u32,
     vis: []u8,
     root: u32 = 0,
+    /// Rightmost slot, or 0 when empty. Lets an append skip a walk down the
+    /// right spine; positional inserts keep it current, removals recompute it.
+    last_slot: u32 = 0,
     cap: u32,
 
     pub fn init(allocator: std.mem.Allocator, cap: u32, vis: []u8) !Treap {
@@ -113,21 +83,36 @@ pub const Treap = struct {
         self.vis = vis;
     }
 
+    /// Same all-or-nothing contract as `Doc.grow`: a failed grow leaves the
+    /// treap on its old capacity, never a mix of old and new arrays.
     pub fn grow(self: *Treap, new_cap: u32) !void {
         const a = self.allocator;
-        self.left = try a.realloc(self.left, new_cap);
-        self.right = try a.realloc(self.right, new_cap);
-        self.parent = try a.realloc(self.parent, new_cap);
-        self.size = try a.realloc(self.size, new_cap);
-        self.vis_size = try a.realloc(self.vis_size, new_cap);
-        self.prio = try a.realloc(self.prio, new_cap);
-        const old_cap: usize = @intCast(self.cap);
-        @memset(self.left[old_cap..], 0);
-        @memset(self.right[old_cap..], 0);
-        @memset(self.parent[old_cap..], 0);
-        @memset(self.size[old_cap..], 0);
-        @memset(self.vis_size[old_cap..], 0);
-        @memset(self.prio[old_cap..], 0);
+        const n: usize = new_cap;
+        const left = try growSlab(u32, a, self.left, n);
+        errdefer a.free(left);
+        const right = try growSlab(u32, a, self.right, n);
+        errdefer a.free(right);
+        const parent = try growSlab(u32, a, self.parent, n);
+        errdefer a.free(parent);
+        const size = try growSlab(u32, a, self.size, n);
+        errdefer a.free(size);
+        const vis_size = try growSlab(u32, a, self.vis_size, n);
+        errdefer a.free(vis_size);
+        const prio = try growSlab(u32, a, self.prio, n);
+        errdefer a.free(prio);
+
+        a.free(self.left);
+        a.free(self.right);
+        a.free(self.parent);
+        a.free(self.size);
+        a.free(self.vis_size);
+        a.free(self.prio);
+        self.left = left;
+        self.right = right;
+        self.parent = parent;
+        self.size = size;
+        self.vis_size = vis_size;
+        self.prio = prio;
         self.cap = new_cap;
     }
 
@@ -205,11 +190,122 @@ pub const Treap = struct {
         return idx;
     }
 
+    /// Rotate `x` above its parent, preserving in-order sequence. Aggregates
+    /// are pulled for the two nodes whose children moved.
+    fn rotateUp(self: *Treap, x: u32) void {
+        const p = self.parent[x];
+        const g = self.parent[p];
+        if (self.left[p] == x) {
+            const b = self.right[x];
+            self.left[p] = b;
+            if (b != 0) self.parent[b] = p;
+            self.right[x] = p;
+        } else {
+            const b = self.left[x];
+            self.right[p] = b;
+            if (b != 0) self.parent[b] = p;
+            self.left[x] = p;
+        }
+        self.parent[p] = x;
+        self.parent[x] = g;
+        if (g != 0) {
+            if (self.left[g] == p) self.left[g] = x else self.right[g] = x;
+        } else {
+            self.root = x;
+        }
+        self.pull(p);
+        self.pull(x);
+    }
+
+    /// Insert `slot` as a leaf, then rotate it up while it outranks its parent,
+    /// then fix the aggregates on the path to the root. `attach` must have run.
+    fn bubbleUp(self: *Treap, slot: u32) void {
+        while (self.parent[slot] != 0 and self.prio[slot] > self.prio[self.parent[slot]]) {
+            self.rotateUp(slot);
+        }
+        var x = self.parent[slot];
+        while (x != 0) {
+            self.pull(x);
+            x = self.parent[x];
+        }
+    }
+
     /// Insert a singleton slot immediately after `pred` (0 = document start).
+    /// Positional insert, not a split/merge: one descent into pred's right
+    /// subtree's left spine (O(1) for an append) plus a priority bubble. The
+    /// old indexOf + split + 2x merge was four traversals of a ~40-deep tree
+    /// per character, which dominated every insert.
     pub fn insertAfter(self: *Treap, pred: u32, slot: u32) void {
-        const idx: u32 = if (pred == 0) 0 else self.indexOf(pred) + 1;
-        const parts = self.split(self.root, idx);
-        self.root = self.merge(self.merge(parts[0], slot), parts[1]);
+        if (self.root == 0) {
+            self.root = slot;
+            self.last_slot = slot;
+            return;
+        }
+        if (pred == self.last_slot) self.last_slot = slot;
+        if (pred == 0) {
+            var x = self.root;
+            while (self.left[x] != 0) x = self.left[x];
+            self.left[x] = slot;
+            self.parent[slot] = x;
+        } else {
+            const r = self.right[pred];
+            if (r == 0) {
+                self.right[pred] = slot;
+                self.parent[slot] = pred;
+            } else {
+                var x = r;
+                while (self.left[x] != 0) x = self.left[x];
+                self.left[x] = slot;
+                self.parent[slot] = x;
+            }
+        }
+        self.bubbleUp(slot);
+    }
+
+    /// Append at the end. Same as `insertAfter(last())` without the walk down.
+    pub fn append(self: *Treap, slot: u32) void {
+        self.last_slot = slot;
+        if (self.root == 0) {
+            self.root = slot;
+            return;
+        }
+        var x = self.root;
+        while (self.right[x] != 0) x = self.right[x];
+        self.right[x] = slot;
+        self.parent[slot] = x;
+        self.bubbleUp(slot);
+    }
+
+    /// Insert at 0-based total index `idx` (idx == length appends).
+    pub fn insertAt(self: *Treap, idx: u32, slot: u32) void {
+        if (idx == self.size[self.root]) self.last_slot = slot;
+        if (self.root == 0) {
+            self.root = slot;
+            return;
+        }
+        var x = self.root;
+        var k = idx;
+        while (true) {
+            const l = self.left[x];
+            const ls = self.size[l];
+            if (k <= ls) {
+                if (l == 0) {
+                    self.left[x] = slot;
+                    self.parent[slot] = x;
+                    break;
+                }
+                x = l;
+            } else {
+                k -= ls + 1;
+                if (self.right[x] == 0) {
+                    self.right[x] = slot;
+                    self.parent[slot] = x;
+                    break;
+                }
+                x = self.right[x];
+            }
+        }
+        self.bubbleUp(slot);
     }
 
     pub fn next(self: *Treap, slot: u32) u32 {
@@ -247,6 +343,11 @@ pub const Treap = struct {
         return x;
     }
 
+    /// Cached rightmost slot. O(1) where `last()` walks the right spine.
+    pub fn lastSlot(self: *Treap) u32 {
+        return self.last_slot;
+    }
+
     pub fn last(self: *Treap) u32 {
         var x = self.root;
         if (x == 0) return 0;
@@ -272,21 +373,25 @@ pub const Treap = struct {
         return 0;
     }
 
-    fn visAtIn(self: *Treap, x: u32, k: u32) u32 {
-        if (x == 0) return 0;
-        const l = self.left[x];
-        const lv = self.vis_size[l];
-        if (k < lv) return self.visAtIn(l, k);
-        var r = k - lv;
-        if (self.vis[x] != 0) {
-            if (r == 0) return x;
-            r -= 1;
-        }
-        return self.visAtIn(self.right[x], r);
-    }
-
+    /// k-th visible slot. Iterative: this is on the per-keystroke path.
     pub fn visAt(self: *Treap, k: u32) u32 {
-        return self.visAtIn(self.root, k);
+        var x = self.root;
+        var r = k;
+        while (x != 0) {
+            const l = self.left[x];
+            const lv = self.vis_size[l];
+            if (r < lv) {
+                x = l;
+                continue;
+            }
+            r -= lv;
+            if (self.vis[x] != 0) {
+                if (r == 0) return x;
+                r -= 1;
+            }
+            x = self.right[x];
+        }
+        return 0;
     }
 
     pub fn updateVis(self: *Treap, slot: u32) void {
@@ -304,6 +409,7 @@ pub const Treap = struct {
         const parts = self.split(self.root, start);
         const rest = self.split(parts[1], count);
         self.root = self.merge(parts[0], rest[1]);
+        self.last_slot = self.last();
     }
 
     pub fn totalLength(self: *Treap) u32 {

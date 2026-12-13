@@ -18,6 +18,21 @@ fn growSlab(comptime T: type, a: std.mem.Allocator, old: []T, n: usize) ![]T {
 
 pub const Target = struct { id: EventId, len: u32 };
 
+/// One replica's dense seq-indexed slabs. `rank[seq]` is the applied rank
+/// (0 = not applied); `slot[seq]` is the text slot (0 = no text, e.g. a
+/// hide/show). Replica seqs are dense from 1, which is what makes the flat id
+/// index possible.
+const RepSlab = struct {
+    rank: std.ArrayListUnmanaged(u32) = .empty,
+    slot: std.ArrayListUnmanaged(u32) = .empty,
+};
+
+/// A replica's seq may not run further ahead of the applied event count than
+/// this. Delivery is per-channel and in order, so the gap is the in-flight
+/// backlog; the guard keeps a hostile far-ahead seq from sizing a dense array
+/// to gigabytes. 64k slots is 512 KB in the worst case.
+const SEQ_WINDOW = 1 << 16;
+
 pub const InsertOp = struct {
     id: EventId,
     deps: [MAX_DEPS]EventId = undefined,
@@ -143,13 +158,19 @@ pub const Doc = struct {
     vis_seq: []u32,
     vis_rep: []u16,
     treap: Treap,
-    hash_cap: u32,
-    h_seq: []u32,
-    h_rep: []u16,
-    h_val: []u32,
-    h_count: u32 = 0,
-    applied_rank: std.AutoHashMapUnmanaged(u64, u32),
-    frontier: std.AutoHashMapUnmanaged(u64, Frontier),
+    /// Dense id index: replica -> (rank[seq], slot[seq]). O(1) reads, no
+    /// hashing, 8 bytes per applied event, and removing an event is two stores
+    /// instead of rebuilding a table.
+    slabs: std.ArrayListUnmanaged(RepSlab) = .empty,
+    slab_ix: std.AutoHashMapUnmanaged(u16, u32) = .empty,
+    /// Last replica looked up, so a run of ops from one author skips the map.
+    hot_replica: u16 = 0,
+    hot_slab: u32 = 0, // 1-based; 0 = cold
+    /// Causal frontier: applied events nothing applied depends on, sorted by
+    /// key. MAX_DEPS bounds it and real frontiers are 1-3 entries, so a linear
+    /// scan beats a hash map; the sort is what keeps local deps deterministic.
+    frontier: [MAX_DEPS]Frontier = undefined,
+    frontier_len: u8 = 0,
     /// Applied events in application order, with the undo data `unapply`
     /// needs. The clock is deliberately not rewound.
     applied_log: std.ArrayListUnmanaged(Applied),
@@ -189,17 +210,6 @@ pub const Doc = struct {
         var treap = try Treap.init(allocator, c, vis);
         errdefer treap.deinit();
 
-        const hash_cap = nextPow2(c * 2);
-        const h_seq = try allocator.alloc(u32, hash_cap);
-        errdefer allocator.free(h_seq);
-        const h_rep = try allocator.alloc(u16, hash_cap);
-        errdefer allocator.free(h_rep);
-        const h_val = try allocator.alloc(u32, hash_cap);
-        errdefer allocator.free(h_val);
-        @memset(h_seq, 0);
-        @memset(h_rep, 0);
-        @memset(h_val, 0);
-
         return .{
             .allocator = allocator,
             .replica = replica,
@@ -213,12 +223,6 @@ pub const Doc = struct {
             .vis_seq = vis_seq,
             .vis_rep = vis_rep,
             .treap = treap,
-            .hash_cap = hash_cap,
-            .h_seq = h_seq,
-            .h_rep = h_rep,
-            .h_val = h_val,
-            .applied_rank = .empty,
-            .frontier = .empty,
             .applied_log = .empty,
             .removed_pool = .empty,
         };
@@ -235,9 +239,12 @@ pub const Doc = struct {
         a.free(self.vis_seq);
         a.free(self.vis_rep);
         self.treap.deinit();
-        a.free(self.h_seq);
-        a.free(self.h_rep);
-        a.free(self.h_val);
+        for (self.slabs.items) |*slab| {
+            slab.rank.deinit(a);
+            slab.slot.deinit(a);
+        }
+        self.slabs.deinit(a);
+        self.slab_ix.deinit(a);
         for (self.applied_log.items) |rec| {
             switch (rec) {
                 .insert => {},
@@ -246,79 +253,94 @@ pub const Doc = struct {
         }
         self.applied_log.deinit(a);
         self.removed_pool.deinit(a);
-        self.applied_rank.deinit(a);
-        self.frontier.deinit(a);
     }
 
-    // ── flat id index ───────────────────────────────────────────────────────
+    // ── dense id index ─────────────────────────────────────────────────────
 
-    fn hashGet(self: *Doc, rep: u16, seq: u32) u32 {
-        const mask = self.hash_cap - 1;
-        var i: u32 = (seq *% 2654435761) ^ (@as(u32, rep) *% 97);
-        i &= mask;
-        while (true) {
-            const v = self.h_val[i];
-            if (v == 0) return 0;
-            if (self.h_rep[i] == rep and self.h_seq[i] == seq) return v;
-            i = (i + 1) & mask;
-        }
+    fn slabHot(self: *Doc, replica: u16) ?u32 {
+        if (self.hot_slab != 0 and self.hot_replica == replica) return self.hot_slab - 1;
+        const ix = self.slab_ix.get(replica) orelse return null;
+        self.hot_replica = replica;
+        self.hot_slab = ix + 1;
+        return ix;
     }
 
-    fn hashGrow(self: *Doc) !void {
-        const cap = nextPow2(self.hash_cap * 2);
-        const seq = try self.allocator.alloc(u32, cap);
-        errdefer self.allocator.free(seq);
-        const rep = try self.allocator.alloc(u16, cap);
-        errdefer self.allocator.free(rep);
-        const val = try self.allocator.alloc(u32, cap);
-        errdefer self.allocator.free(val);
-        @memset(seq, 0);
-        @memset(rep, 0);
-        @memset(val, 0);
-        const mask = cap - 1;
-        var slot: u32 = 1;
-        while (slot <= self.len) : (slot += 1) {
-            const r = self.replica_of[slot];
-            const q = self.seq_of[slot];
-            var i: u32 = (q *% 2654435761) ^ (@as(u32, r) *% 97);
-            i &= mask;
-            while (val[i] != 0) i = (i + 1) & mask;
-            val[i] = slot;
-            rep[i] = r;
-            seq[i] = q;
+    fn slabFor(self: *Doc, replica: u16) !u32 {
+        if (self.hot_slab != 0 and self.hot_replica == replica) return self.hot_slab - 1;
+        const gop = try self.slab_ix.getOrPut(self.allocator, replica);
+        if (!gop.found_existing) {
+            try self.slabs.append(self.allocator, .{});
+            gop.value_ptr.* = @intCast(self.slabs.items.len - 1);
         }
-        self.allocator.free(self.h_seq);
-        self.allocator.free(self.h_rep);
-        self.allocator.free(self.h_val);
-        self.hash_cap = cap;
-        self.h_seq = seq;
-        self.h_rep = rep;
-        self.h_val = val;
+        const ix = gop.value_ptr.*;
+        self.hot_replica = replica;
+        self.hot_slab = ix + 1;
+        return ix;
     }
 
-    fn hashPut(self: *Doc, rep: u16, seq: u32, slot: u32) void {
-        const mask = self.hash_cap - 1;
-        var i: u32 = (seq *% 2654435761) ^ (@as(u32, rep) *% 97);
-        i &= mask;
-        while (true) {
-            const v = self.h_val[i];
-            if (v == 0) {
-                self.h_val[i] = slot;
-                self.h_rep[i] = rep;
-                self.h_seq[i] = seq;
-                self.h_count += 1;
-                return;
-            }
-            if (self.h_rep[i] == rep and self.h_seq[i] == seq) {
-                self.h_val[i] = slot;
-                return;
-            }
-            i = (i + 1) & mask;
+    /// Make seq `seq` addressable for `replica`, zero-filled, and return the
+    /// replica's slab index. Grows geometrically so appends do not resize per
+    /// op. The index is threaded through apply on purpose: looking it up again
+    /// after a vis op would find the *target's* slab, not the author's.
+    fn ensureSeq(self: *Doc, replica: u16, seq: u32) !u32 {
+        const applied = @as(u64, self.len) + self.applied_log.items.len + 1;
+        if (@as(u64, seq) > applied + SEQ_WINDOW) return error.SeqOutOfRange;
+
+        const ix = try self.slabFor(replica);
+        const slab = &self.slabs.items[ix];
+        const need: usize = @as(usize, seq) + 1;
+        if (need > slab.rank.items.len) {
+            const want = @max(need, @as(usize, slab.rank.items.len) * 2);
+            const old = slab.rank.items.len;
+            try slab.rank.resize(self.allocator, want);
+            @memset(slab.rank.items[old..], 0);
         }
+        if (need > slab.slot.items.len) {
+            const want = @max(need, @as(usize, slab.slot.items.len) * 2);
+            const old = slab.slot.items.len;
+            try slab.slot.resize(self.allocator, want);
+            @memset(slab.slot.items[old..], 0);
+        }
+        return ix;
+    }
+
+    fn appliedRank(self: *Doc, id: EventId) ?u32 {
+        const ix = self.slabHot(id.replica) orelse return null;
+        const rank = self.slabs.items[ix].rank.items;
+        if (id.seq >= rank.len) return null;
+        const r = rank[id.seq];
+        return if (r == 0) null else r;
+    }
+
+    fn isApplied(self: *Doc, id: EventId) bool {
+        return self.appliedRank(id) != null;
+    }
+
+    /// Record an applied op. The id's seq slot carries the rank, which is what
+    /// idempotency, dep checks and frontier ranks read.
+    fn recordRank(self: *Doc, ix: u32, seq: u32, rank: u32) void {
+        self.slabs.items[ix].rank.items[seq] = rank;
+    }
+
+    fn recordSlot(self: *Doc, ix: u32, seq: u32, slot: u32) void {
+        self.slabs.items[ix].slot.items[seq] = slot;
+    }
+
+    /// Forget an unapplied event: both the rank and the slot go back to zero so
+    /// a replay starts clean.
+    fn forget(self: *Doc, id: EventId) void {
+        const ix = self.slabHot(id.replica) orelse return;
+        const slab = &self.slabs.items[ix];
+        if (id.seq >= slab.rank.items.len) return;
+        slab.rank.items[id.seq] = 0;
+        slab.slot.items[id.seq] = 0;
     }
 
     pub fn slotOf(self: *Doc, rep: u16, seq: u32) u32 {
-        return self.hashGet(rep, seq);
+        const ix = self.slabHot(rep) orelse return 0;
+        const slots = self.slabs.items[ix].slot.items;
+        if (seq >= slots.len) return 0;
+        return slots[seq];
     }
 
     pub fn idOf(self: *Doc, slot: u32) EventId {
@@ -370,23 +392,21 @@ pub const Doc = struct {
         self.cap = new_cap;
     }
 
-    /// Reserve slab and id-index space for `n` slots. `applyInsert` calls this
-    /// once per run so appending the run cannot fail midway; without it an OOM
-    /// on the third char would leave a partial insert that a retry duplicates.
+    /// Reserve slab space for `n` slots. `applyInsert` calls this once per run
+    /// so appending the run cannot fail midway; without it an OOM on the third
+    /// char would leave a partial insert that a retry duplicates.
     fn reserveSlots(self: *Doc, n: usize) !void {
         const want: u64 = @as(u64, self.len) + n + 1;
         while (want > self.cap) {
             const next = std.math.mul(u32, self.cap, 2) catch return error.OutOfMemory;
             try self.grow(next);
         }
-        while ((@as(u64, self.h_count) + n) * 10 >= @as(u64, self.hash_cap) * 7) {
-            try self.hashGrow();
-        }
     }
 
-    /// Append one slot. Capacity is already reserved (`reserveSlots`), so this
-    /// cannot fail and a whole op applies or none of it does.
-    fn allocSlot(self: *Doc, rep: u16, seq: u32, rank: u32, c: u16, visible: u8) u32 {
+    /// Append one slot. Capacity is already reserved (`reserveSlots`) and the
+    /// id index already sized (`ensureSeq`), so this cannot fail and a whole op
+    /// applies or none of it does.
+    fn allocSlot(self: *Doc, slab_ix: u32, rep: u16, seq: u32, rank: u32, c: u16, visible: u8) u32 {
         std.debug.assert(self.len + 1 < self.cap);
         const slot = self.len + 1;
         self.len = slot;
@@ -399,33 +419,61 @@ pub const Doc = struct {
         self.vis_seq[slot] = 0;
         self.vis_rep[slot] = 0;
         self.treap.attach(slot);
-        self.hashPut(rep, seq, slot);
+        self.recordSlot(slab_ix, seq, slot);
         return slot;
     }
 
     // ── local edits ─────────────────────────────────────────────────────────
 
-    fn frontierDeps(self: *Doc, out: *[MAX_DEPS]EventId) ![]const EventId {
-        var n: usize = 0;
-        var it = self.frontier.valueIterator();
-        while (it.next()) |v| {
-            if (n >= MAX_DEPS) return error.TooManyDeps;
-            out[n] = .{ .replica = v.replica, .seq = v.seq };
-            n += 1;
+    fn frontierFind(self: *const Doc, key: u64) ?usize {
+        for (self.frontier[0..self.frontier_len], 0..) |f, i| {
+            if (eventKey(f.replica, f.seq) == key) return i;
         }
-        const deps = out[0..n];
-        std.sort.pdq(EventId, deps, {}, struct {
-            fn lt(_: void, a: EventId, b: EventId) bool {
-                return a.key() < b.key();
+        return null;
+    }
+
+    fn frontierContains(self: *const Doc, key: u64) bool {
+        return self.frontierFind(key) != null;
+    }
+
+    /// Insert keeping the array sorted by key, so deps are already in the
+    /// serialized order when an op is minted. Duplicate keys replace.
+    fn frontierPut(self: *Doc, f: Frontier) !void {
+        const key = eventKey(f.replica, f.seq);
+        var i: usize = 0;
+        while (i < self.frontier_len) : (i += 1) {
+            const k = eventKey(self.frontier[i].replica, self.frontier[i].seq);
+            if (k == key) {
+                self.frontier[i] = f;
+                return;
             }
-        }.lt);
-        return deps;
+            if (k > key) break;
+        }
+        if (self.frontier_len >= MAX_DEPS) return error.TooManyDeps;
+        var j: usize = self.frontier_len;
+        while (j > i) : (j -= 1) self.frontier[j] = self.frontier[j - 1];
+        self.frontier[i] = f;
+        self.frontier_len += 1;
+    }
+
+    fn frontierRemove(self: *Doc, key: u64) bool {
+        const i = self.frontierFind(key) orelse return false;
+        var j = i;
+        while (j + 1 < self.frontier_len) : (j += 1) self.frontier[j] = self.frontier[j + 1];
+        self.frontier_len -= 1;
+        return true;
+    }
+
+    fn frontierDeps(self: *Doc, out: *[MAX_DEPS]EventId) ![]const EventId {
+        for (self.frontier[0..self.frontier_len], 0..) |f, i| {
+            out[i] = .{ .replica = f.replica, .seq = f.seq };
+        }
+        return out[0..self.frontier_len];
     }
 
     fn frontierRank(self: *Doc) u32 {
         var max: u32 = 0;
-        var it = self.frontier.valueIterator();
-        while (it.next()) |v| max = @max(max, v.rank);
+        for (self.frontier[0..self.frontier_len]) |f| max = @max(max, f.rank);
         return max + 1;
     }
 
@@ -501,30 +549,42 @@ pub const Doc = struct {
     pub fn apply(self: *Doc, op: Op) !void {
         // At-least-once delivery: a re-delivered event is a no-op. A same-id op
         // with different bytes is a fork, detected by the sync layer's byte compare.
-        if (self.applied_rank.contains(op.id().key())) return;
+        if (self.isApplied(op.id())) return;
         for (op.deps()) |dep| {
-            if (!self.applied_rank.contains(dep.key())) return error.MissingDep;
+            if (!self.isApplied(dep)) return error.MissingDep;
         }
         const deps = op.deps();
         var removed_buf: [MAX_DEPS]EventId = undefined;
         var removed_len: u8 = 0;
         for (deps) |dep| {
-            if (self.frontier.contains(dep.key())) {
+            if (self.frontierContains(dep.key())) {
                 removed_buf[removed_len] = dep;
                 removed_len += 1;
             }
         }
+        // Exact capacity check before mutating: the op replaces the heads it
+        // depends on and adds itself, so nothing can fail halfway.
+        if (@as(usize, self.frontier_len) - removed_len + 1 > MAX_DEPS) return error.TooManyDeps;
         // Reserve everything the op needs before touching the document, so an
         // allocation failure cannot leave an applied-but-unrecorded op (which a
         // retry would apply a second time).
         try self.removed_pool.ensureUnusedCapacity(self.allocator, removed_len);
         try self.applied_log.ensureUnusedCapacity(self.allocator, 1);
-        try self.applied_rank.ensureUnusedCapacity(self.allocator, 1);
-        try self.frontier.ensureUnusedCapacity(self.allocator, 1);
+        // Size the dense index for the whole op (a run occupies one seq per
+        // char) before mutating, so recording cannot fail midway.
+        const op_id = op.id();
+        const op_slab = switch (op) {
+            .insert => |o| blk: {
+                const last = @as(u64, op_id.seq) + o.text.len - 1;
+                if (last > std.math.maxInt(u32)) return error.OutOfRange;
+                break :blk try self.ensureSeq(op_id.replica, @intCast(last));
+            },
+            .hide, .show => try self.ensureSeq(op_id.replica, op_id.seq),
+        };
         switch (op) {
             .insert => |o| {
                 const first_slot = self.len + 1;
-                try self.applyInsert(o);
+                try self.applyInsert(o, op_slab);
                 self.removed_pool.appendSliceAssumeCapacity(removed_buf[0..removed_len]);
                 self.applied_log.appendAssumeCapacity(.{ .insert = .{
                     .id = o.id,
@@ -536,36 +596,45 @@ pub const Doc = struct {
             .hide => |o| try self.applyVisRecorded(o, 0, removed_buf[0..removed_len]),
             .show => |o| try self.applyVisRecorded(o, 1, removed_buf[0..removed_len]),
         }
-        const op_id = op.id();
-        self.applied_rank.putAssumeCapacity(op_id.key(), op.rank());
-        for (removed_buf[0..removed_len]) |dep| _ = self.frontier.remove(dep.key());
-        self.frontier.putAssumeCapacity(op_id.key(), .{
+        self.recordRank(op_slab, op_id.seq, op.rank());
+        for (removed_buf[0..removed_len]) |dep| _ = self.frontierRemove(dep.key());
+        try self.frontierPut(.{
             .replica = op_id.replica,
             .seq = op_id.seq,
             .rank = op.rank(),
         });
     }
 
-    fn applyInsert(self: *Doc, op: InsertOp) !void {
+    fn applyInsert(self: *Doc, op: InsertOp, slab_ix: u32) !void {
         const anchor_slot = if (op.anchor) |a| self.slotOf(a.replica, a.seq) else 0;
         if (op.anchor != null and anchor_slot == 0) return error.MissingAnchor;
-        var cur = if (anchor_slot != 0) self.treap.next(anchor_slot) else self.treap.first();
-        while (cur != 0) {
-            const ord = ids.compare(
-                self.rank_of[cur],
-                self.seq_of[cur],
-                self.replica_of[cur],
-                op.rank,
-                op.id.seq,
-                op.id.replica,
-            );
-            if (ord != .gt) break;
-            cur = self.treap.next(cur);
+
+        // Typing appends after the last node, so it needs no rank scan at all.
+        // Everything else scans from the anchor for the first node that outranks
+        // this op (ties by replica, seq — the serialized order).
+        var pred: u32 = 0;
+        if (anchor_slot != 0 and anchor_slot == self.treap.lastSlot()) {
+            pred = anchor_slot;
+        } else {
+            var cur = if (anchor_slot != 0) self.treap.next(anchor_slot) else self.treap.first();
+            while (cur != 0) {
+                const ord = ids.compare(
+                    self.rank_of[cur],
+                    self.seq_of[cur],
+                    self.replica_of[cur],
+                    op.rank,
+                    op.id.seq,
+                    op.id.replica,
+                );
+                if (ord != .gt) break;
+                cur = self.treap.next(cur);
+            }
+            pred = if (cur != 0) self.treap.prev(cur) else self.treap.lastSlot();
         }
-        var pred = if (cur != 0) self.treap.prev(cur) else self.treap.last();
         try self.reserveSlots(op.text.len);
         for (op.text, 0..) |c, i| {
             const slot = self.allocSlot(
+                slab_ix,
                 op.id.replica,
                 op.id.seq + @as(u32, @intCast(i)),
                 op.rank,
@@ -660,8 +729,10 @@ pub const Doc = struct {
         const idx = self.treap.indexOf(first);
         self.treap.removeRange(idx, n);
         self.len = first - 1;
-        self.rebuildHash();
-        _ = self.applied_rank.remove(rec.id.key());
+        // Clear the dense entries for the run. This used to rebuild the whole
+        // id table, which made undoing one character O(document).
+        var i: u32 = 0;
+        while (i < n) : (i += 1) self.forget(.{ .replica = rec.id.replica, .seq = rec.id.seq + i });
         if (rec.removed_len > self.removed_pool.items.len) return error.InvalidUnapply;
         const start = self.removed_pool.items.len - rec.removed_len;
         try self.restoreFrontier(self.removed_pool.items[start..], rec.id);
@@ -676,7 +747,7 @@ pub const Doc = struct {
             self.vis_rep[u.slot] = u.rep;
             self.treap.updateVis(u.slot);
         }
-        _ = self.applied_rank.remove(rec.id.key());
+        self.forget(rec.id);
         if (rec.removed_len > self.removed_pool.items.len) return error.InvalidUnapply;
         const start = self.removed_pool.items.len - rec.removed_len;
         try self.restoreFrontier(self.removed_pool.items[start..], rec.id);
@@ -687,26 +758,10 @@ pub const Doc = struct {
     /// dep can leave an ancestor in the frontier, which is not the minimal head
     /// set of the surviving prefix.
     fn restoreFrontier(self: *Doc, removed: []const EventId, removed_id: EventId) !void {
-        _ = self.frontier.remove(removed_id.key());
-        try self.frontier.ensureUnusedCapacity(self.allocator, @intCast(removed.len));
+        _ = self.frontierRemove(removed_id.key());
         for (removed) |dep| {
-            const rank = self.applied_rank.get(dep.key()) orelse continue;
-            self.frontier.putAssumeCapacity(dep.key(), .{
-                .replica = dep.replica,
-                .seq = dep.seq,
-                .rank = rank,
-            });
-        }
-    }
-
-    fn rebuildHash(self: *Doc) void {
-        @memset(self.h_seq, 0);
-        @memset(self.h_rep, 0);
-        @memset(self.h_val, 0);
-        self.h_count = 0;
-        var slot: u32 = 1;
-        while (slot <= self.len) : (slot += 1) {
-            self.hashPut(self.replica_of[slot], self.seq_of[slot], slot);
+            const rank = self.appliedRank(dep) orelse continue;
+            try self.frontierPut(.{ .replica = dep.replica, .seq = dep.seq, .rank = rank });
         }
     }
 
@@ -763,19 +818,9 @@ pub const Doc = struct {
             s = self.treap.next(s);
         }
 
-        const version = try allocator.alloc(Frontier, self.frontier.count());
+        const version = try allocator.alloc(Frontier, self.frontier_len);
         errdefer allocator.free(version);
-        var it = self.frontier.valueIterator();
-        var j: usize = 0;
-        while (it.next()) |v| {
-            version[j] = v.*;
-            j += 1;
-        }
-        std.sort.pdq(Frontier, version, {}, struct {
-            fn lt(_: void, a: Frontier, b: Frontier) bool {
-                return eventKey(a.replica, a.seq) < eventKey(b.replica, b.seq);
-            }
-        }.lt);
+        @memcpy(version, self.frontier[0..self.frontier_len]);
 
         return .{
             .allocator = allocator,
@@ -809,13 +854,17 @@ pub const Doc = struct {
         try doc.reserveSlots(snap.rank.len);
         var i: usize = 0;
         while (i < snap.rank.len) : (i += 1) {
-            const slot = doc.allocSlot(snap.replica[i], snap.seq[i], snap.rank[i], snap.ch[i], snap.vis[i]);
-            doc.treap.insertAfter(doc.treap.last(), slot);
-            try doc.applied_rank.put(allocator, eventKey(snap.replica[i], snap.seq[i]), snap.rank[i]);
+            const ix = try doc.ensureSeq(snap.replica[i], snap.seq[i]);
+            const slot = doc.allocSlot(ix, snap.replica[i], snap.seq[i], snap.rank[i], snap.ch[i], snap.vis[i]);
+            doc.treap.append(slot);
+            doc.recordRank(ix, snap.seq[i], snap.rank[i]);
         }
         for (snap.version) |v| {
-            try doc.frontier.put(allocator, eventKey(v.replica, v.seq), v);
-            try doc.applied_rank.put(allocator, eventKey(v.replica, v.seq), v.rank);
+            try doc.frontierPut(v);
+            // A version head is an applied event; keep its rank entry even when
+            // the copied slab above did not cover it.
+            const ix = try doc.ensureSeq(v.replica, v.seq);
+            doc.recordRank(ix, v.seq, v.rank);
         }
         doc.next_seq = if (snap.author == replica) snap.next_seq else 1;
         return doc;
@@ -1146,8 +1195,8 @@ test "unapply restores deps for the next local op" {
 }
 
 fn expectFrontier(doc: *Doc, expected: []const EventId) !void {
-    try std.testing.expectEqual(expected.len, doc.frontier.count());
-    for (expected) |id| try std.testing.expect(doc.frontier.contains(id.key()));
+    try std.testing.expectEqual(@as(u8, @intCast(expected.len)), doc.frontier_len);
+    for (expected) |id| try std.testing.expect(doc.frontierContains(id.key()));
 }
 
 test "unapply keeps the frontier minimal across concurrent heads" {
@@ -1390,7 +1439,38 @@ test "more than MAX_DEPS concurrent heads fails loudly" {
         defer branch.deinit();
         try branch.apply(.{ .insert = root });
         const op = try branch.localInsert(1, &[_]u16{'x'});
-        try hub.apply(.{ .insert = op });
+        if (r == 10 + MAX_DEPS) {
+            // The frontier is full: the 65th head cannot be recorded, so the op
+            // is refused outright rather than applied with truncated causality.
+            try std.testing.expectError(error.TooManyDeps, hub.apply(.{ .insert = op }));
+            try std.testing.expectEqual(@as(usize, MAX_DEPS), hub.totalLength() - 1);
+        } else {
+            try hub.apply(.{ .insert = op });
+        }
     }
-    try std.testing.expectError(error.TooManyDeps, hub.localInsert(0, &[_]u16{'z'}));
+    // Minting from a full frontier is fine: the op depends on all 64 heads and
+    // replaces them, so the new frontier is just itself.
+    const last = try hub.localInsert(hub.visibleLength(), &[_]u16{'z'});
+    try std.testing.expectEqual(@as(u8, MAX_DEPS), last.deps_len);
+}
+
+test "a seq far ahead of the applied events is rejected, not allocated" {
+    // The dense id index is sized by seq. Delivery is ordered per channel, so a
+    // gap this large is hostile (or hopelessly stale) and must not size an
+    // array of gigabytes. The document must also be untouched.
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{'a'});
+
+    var op = InsertOp{
+        .id = .{ .replica = 9, .seq = 1 << 24 },
+        .rank = 2,
+        .anchor = null,
+        .text = &[_]u16{'x'},
+    };
+    op.deps[0] = .{ .replica = 1, .seq = 1 };
+    op.deps_len = 1;
+    try std.testing.expectError(error.SeqOutOfRange, doc.apply(.{ .insert = op }));
+    try expectRender(&doc, "a");
+    try std.testing.expectEqual(@as(u32, 0), doc.slotOf(9, 1 << 24));
 }
