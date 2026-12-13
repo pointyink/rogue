@@ -16,6 +16,7 @@ import { createComments } from './comments.js'
 import { createSuggestions } from './suggestions.js'
 import { resolveReplicaId, syncBaseUrlFromWsUrl } from './replica.js'
 import { createSyncClient } from './sync-client.js'
+import { createPresence } from './presence.js'
 import { createDocBus } from './doc-bus.js'
 import { rejectedGids, addRejectedGid, cachedPayloads } from './doc-cache.js'
 
@@ -79,6 +80,7 @@ function withTimeout(p, ms, fallback) {
  *   sizeWarn?: { ops?: number, opBytes?: number, crdtBytes?: number },
  *   onSizeWarning?: (stats: import('./sync.js').NodeStats, key: 'ops' | 'opBytes' | 'crdtBytes') => void,
  *   onError?: (error: import('./crdt_error.js').CrdtError) => void,
+ *   presence?: boolean,
  *   onDocDeleted?: (docId: string) => void,
  *   onLimit?: (info: { kind: string, level: 'warning' | 'exceeded', limit: number, used: number }) => void,
  *   comments?: {
@@ -97,7 +99,7 @@ function withTimeout(p, ms, fallback) {
  * engine node and (if enabled) the comments/suggestions APIs.
  *
  * @param {EditorSessionOptions} options
- * @returns {Promise<{ node: import('./sync.js').RogueNode, comments: import('./comments.js').Comments | null, suggestions: import('./suggestions.js').Suggestions | null, deleteDoc: () => void, pendingCount: () => Promise<number> }>}
+ * @returns {Promise<{ node: import('./sync.js').RogueNode, comments: import('./comments.js').Comments | null, suggestions: import('./suggestions.js').Suggestions | null, presence: { subscribe: (fn: (peers: import('./presence.js').Peer[]) => void) => () => void, destroy: () => void } | null, deleteDoc: () => void, pendingCount: () => Promise<number> }>}
  */
 export async function createEditorSession({
   element,
@@ -130,6 +132,7 @@ export async function createEditorSession({
   onError,
   onDocDeleted,
   onLimit,
+  presence: presenceOpt,
   comments: commentsOpt,
   suggestions: suggestionsOpt,
 }) {
@@ -143,6 +146,8 @@ export async function createEditorSession({
   let suggestions = null
   /** @type {import('./doc-bus.js').DocBus | null} */
   let docBus = null
+  /** @type {import('./presence.js').Presence | null} */
+  let presence = null
 
   // Multi-tab: `loaded` gates on the initial sync, `editable` gates on
   // permission — a read-only viewer never becomes editable.
@@ -380,6 +385,7 @@ export async function createEditorSession({
       onProgress,
       onCommentChanged: () => comments?.handleRemoteChange(),
       onSuggestionChanged: () => suggestions?.handleRemoteChange(),
+      onPresence: (msg) => presence?.receive(msg),
       onDocDeleted,
       onLimit,
       // Verdicts the server has already recorded, delivered before the op
@@ -419,10 +425,32 @@ export async function createEditorSession({
     }
   }
 
+  // Live carets: the engine owns the transport and the anchors, so the host
+  // only subscribes to the peers it should paint.
+  if (presenceOpt && syncClient) {
+    presence = createPresence({
+      crdt: node.crdt,
+      rope: node.rope,
+      element,
+      doc,
+      win,
+      send: (payload) => syncClient?.sendPresence(payload),
+    })
+  }
+
   return {
     node,
     comments,
     suggestions,
+    presence: presence
+      ? {
+          subscribe: presence.subscribe,
+          /** Stop the presence timers/listeners. Call when a host tears the
+           *  session down without a page unload (a single-page host swapping
+           *  docs), or the controller keeps crdt/rope/element alive. */
+          destroy: presence.destroy,
+        }
+      : null,
     deleteDoc: () => syncClient?.sendDelete(),
     /** Unacked local ops (0 when there is no sync client). A recovery panel
      *  shows this as "N ops not sent" — the usual stuck-sync symptom. */

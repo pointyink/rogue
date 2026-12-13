@@ -2,7 +2,7 @@
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onDocDeleted, onRejections, onLimit, persist }: SyncClientOptions): SyncClient;
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, persist }: SyncClientOptions): SyncClient;
 export type ApplyOutcome = "applied" | "parked" | "rejected" | "deferred";
 /**
  * `persist` defaults to true: every merged op is appended to the IndexedDB doc
@@ -28,6 +28,18 @@ export type SyncClientOptions = {
         suggestion_id: string;
         op: string;
     }) => void;
+    onPresence?: (msg: {
+        user_id?: string;
+        cursor?: {
+            start_id: string;
+            end_id: string;
+        };
+        pointer?: {
+            x: number;
+            y: number;
+        };
+        visible?: boolean;
+    }) => void;
     onDocDeleted?: (docId: string) => void;
     onLimit?: (info: {
         kind: string;
@@ -41,6 +53,17 @@ export type SyncClientOptions = {
 export type SyncClient = {
     send: (payload: Uint8Array) => void;
     reject: (gid: string) => void;
+    sendPresence: (payload: {
+        cursor?: {
+            start_id: string;
+            end_id: string;
+        };
+        pointer?: {
+            x: number;
+            y: number;
+        };
+        visible?: boolean;
+    }) => void;
     sendDelete: () => void;
     destroy: () => void;
     isReady: () => boolean;
