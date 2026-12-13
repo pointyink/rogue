@@ -1,4 +1,45 @@
+/// Same all-or-nothing contract as `Doc.grow`: a failed grow leaves the
+/// treap on its old capacity, never a mix of old and new arrays.
+pub fn grow(self: *Treap, new_cap: u32) !void {
+    const a = self.allocator;
+    const n: usize = new_cap;
+    const left = try growSlab(u32, a, self.left, n);
+    errdefer a.free(left);
+    const right = try growSlab(u32, a, self.right, n);
+    errdefer a.free(right);
+    const parent = try growSlab(u32, a, self.parent, n);
+    errdefer a.free(parent);
+    const size = try growSlab(u32, a, self.size, n);
+    errdefer a.free(size);
+    const vis_size = try growSlab(u32, a, self.vis_size, n);
+    errdefer a.free(vis_size);
+    const prio = try growSlab(u32, a, self.prio, n);
+    errdefer a.free(prio);
+
+    a.free(self.left);
+    a.free(self.right);
+    a.free(self.parent);
+    a.free(self.size);
+    a.free(self.vis_size);
+    a.free(self.prio);
+    self.left = left;
+    self.right = right;
+    self.parent = parent;
+    self.size = size;
+    self.vis_size = vis_size;
+    self.prio = prio;
+    self.cap = new_cap;
+}
+
 const std = @import("std");
+
+/// Fresh slab, copy old contents, zero the tail.
+fn growSlab(comptime T: type, a: std.mem.Allocator, old: []T, n: usize) ![]T {
+    const new = try a.alloc(T, n);
+    @memcpy(new[0..old.len], old);
+    @memset(new[old.len..], std.mem.zeroes(T));
+    return new;
+}
 
 fn hash32(x: u32) u32 {
     var h: u32 = x ^ 0x9e3779b9;
@@ -24,20 +65,20 @@ pub const Treap = struct {
     cap: u32,
 
     pub fn init(allocator: std.mem.Allocator, cap: u32, vis: []u8) !Treap {
+        // errdefer per slab: a failure on slab four must not leak slabs one
+        // through three.
         const left = try allocator.alloc(u32, cap);
+        errdefer allocator.free(left);
         const right = try allocator.alloc(u32, cap);
+        errdefer allocator.free(right);
         const parent = try allocator.alloc(u32, cap);
+        errdefer allocator.free(parent);
         const size = try allocator.alloc(u32, cap);
+        errdefer allocator.free(size);
         const vis_size = try allocator.alloc(u32, cap);
+        errdefer allocator.free(vis_size);
         const prio = try allocator.alloc(u32, cap);
-        errdefer {
-            allocator.free(left);
-            allocator.free(right);
-            allocator.free(parent);
-            allocator.free(size);
-            allocator.free(vis_size);
-            allocator.free(prio);
-        }
+        errdefer allocator.free(prio);
         @memset(left, 0);
         @memset(right, 0);
         @memset(parent, 0);

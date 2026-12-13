@@ -1,6 +1,7 @@
 const std = @import("std");
 const ids = @import("ids.zig");
 const doc_mod = @import("doc.zig");
+const codec = @import("codec.zig");
 
 const Doc = doc_mod.Doc;
 const EventId = ids.EventId;
@@ -8,6 +9,41 @@ const Op = doc_mod.Op;
 const Target = doc_mod.Target;
 const Frontier = doc_mod.Frontier;
 const Snapshot = doc_mod.Snapshot;
+
+/// One random local edit — a show, a hide of 1-3 visible chars, or an insert of
+/// a 1-3 char run — appended to the caller's op list and hiding bookkeeping.
+/// Shared by both fuzzes so they cannot drift apart in coverage.
+fn randomLocalOp(
+    aa: std.mem.Allocator,
+    doc: *Doc,
+    hidden: *std.ArrayListUnmanaged(EventId),
+    rand: std.Random,
+) !Op {
+    const vis_len = doc.visibleLength();
+    const choice = rand.uintLessThan(u8, 10);
+
+    if (choice < 1 and hidden.items.len > 0) {
+        // Show one previously hidden char (possibly already shown by a peer).
+        const hid = hidden.items[rand.uintLessThan(usize, hidden.items.len)];
+        const targets = try aa.alloc(Target, 1);
+        targets[0] = .{ .id = hid, .len = 1 };
+        return .{ .show = try doc.localShow(targets) };
+    }
+    if (choice < 3 and vis_len > 0) {
+        const targets = try aa.alloc(Target, 4);
+        const max_len = @min(@as(u32, 3), vis_len);
+        const len = 1 + rand.uintLessThan(u32, max_len);
+        const start = rand.uintLessThan(u32, vis_len - len + 1);
+        const op = try doc.localHide(start, len, targets);
+        for (op.targets) |t| try hidden.append(aa, t.id);
+        return .{ .hide = op };
+    }
+    const n = 1 + rand.uintLessThan(usize, 3);
+    const text = try aa.alloc(u16, n);
+    for (text) |*c| c.* = 'a' + @as(u16, @intCast(rand.uintLessThan(u8, 26)));
+    const at = rand.uintLessThan(u32, vis_len + 1);
+    return .{ .insert = try doc.localInsert(at, text) };
+}
 
 fn expectSnapshotsEq(a: *const Snapshot, b: *const Snapshot) !void {
     try std.testing.expectEqualSlices(u16, a.replica, b.replica);
@@ -65,32 +101,8 @@ fn delayedNetwork(comptime n_replicas: usize, seed: u64, n_steps: usize) !void {
 
     for (0..n_steps) |_| {
         const idx = rand.uintLessThan(usize, n_replicas);
-        const vis_len = docs[idx].visibleLength();
-        const choice = rand.uintLessThan(u8, 10);
-
-        if (choice < 1 and hidden[idx].items.len > 0) {
-            // Show one previously hidden char (possibly already shown by a peer).
-            const hid = hidden[idx].items[rand.uintLessThan(usize, hidden[idx].items.len)];
-            const targets = try aa.alloc(Target, 1);
-            targets[0] = .{ .id = hid, .len = 1 };
-            const op = try docs[idx].localShow(targets);
-            try ops[idx].append(aa, .{ .show = op });
-        } else if (choice < 3 and vis_len > 0) {
-            const targets = try aa.alloc(Target, 4);
-            const max_len = @min(@as(u32, 3), vis_len);
-            const len = 1 + rand.uintLessThan(u32, max_len);
-            const start = rand.uintLessThan(u32, vis_len - len + 1);
-            const op = try docs[idx].localHide(start, len, targets);
-            for (op.targets) |t| try hidden[idx].append(aa, t.id);
-            try ops[idx].append(aa, .{ .hide = op });
-        } else {
-            const n = 1 + rand.uintLessThan(usize, 3);
-            const text = try aa.alloc(u16, n);
-            for (text) |*c| c.* = 'a' + @as(u16, @intCast(rand.uintLessThan(u8, 26)));
-            const at = rand.uintLessThan(u32, vis_len + 1);
-            const op = try docs[idx].localInsert(at, text);
-            try ops[idx].append(aa, .{ .insert = op });
-        }
+        const local = try randomLocalOp(aa, &docs[idx], &hidden[idx], rand);
+        try ops[idx].append(aa, local);
 
         for (0..n_replicas) |target| {
             for (0..n_replicas) |src| {
@@ -186,29 +198,8 @@ fn unapplyPrefix(seed: u64, n_steps: usize) !void {
     defer hidden.deinit(aa);
 
     for (0..n_steps) |_| {
-        const vis_len = doc.visibleLength();
-        const choice = rand.uintLessThan(u8, 10);
-        if (choice < 1 and hidden.items.len > 0) {
-            const targets = try aa.alloc(Target, 1);
-            targets[0] = .{ .id = hidden.items[rand.uintLessThan(usize, hidden.items.len)], .len = 1 };
-            const op = try doc.localShow(targets);
-            try ops.append(aa, .{ .show = op });
-        } else if (choice < 3 and vis_len > 0) {
-            const targets = try aa.alloc(Target, 4);
-            const max_len = @min(@as(u32, 3), vis_len);
-            const len = 1 + rand.uintLessThan(u32, max_len);
-            const start = rand.uintLessThan(u32, vis_len - len + 1);
-            const op = try doc.localHide(start, len, targets);
-            for (op.targets) |t| try hidden.append(aa, t.id);
-            try ops.append(aa, .{ .hide = op });
-        } else {
-            const n = 1 + rand.uintLessThan(usize, 3);
-            const text = try aa.alloc(u16, n);
-            for (text) |*c| c.* = 'a' + @as(u16, @intCast(rand.uintLessThan(u8, 26)));
-            const at = rand.uintLessThan(u32, vis_len + 1);
-            const op = try doc.localInsert(at, text);
-            try ops.append(aa, .{ .insert = op });
-        }
+        const op = try randomLocalOp(aa, &doc, &hidden, rand);
+        try ops.append(aa, op);
     }
 
     const keep = rand.uintLessThan(usize, ops.items.len + 1);
@@ -231,5 +222,122 @@ test "unapply(k) equals a fresh prefix replay (seed sweep)" {
     var seed: u64 = 1;
     while (seed <= seeds) : (seed += 1) {
         try unapplyPrefix(seed, steps);
+    }
+}
+
+/// Rebuild an owned `Op` from a zero-copy `View`, so a decoded frame can be
+/// applied and compared like one produced locally.
+fn opFromView(aa: std.mem.Allocator, v: codec.View) !Op {
+    var deps: [doc_mod.MAX_DEPS]EventId = undefined;
+    const n = v.depsLen();
+    if (n > doc_mod.MAX_DEPS) return error.TooManyDeps;
+    for (0..n) |i| deps[i] = v.depsAt(i);
+
+    switch (v.kind) {
+        .insert => {
+            var op = doc_mod.InsertOp{
+                .id = v.id,
+                .rank = v.rank,
+                .anchor = v.anchor,
+                .text = try aa.dupe(u16, v.text),
+            };
+            @memcpy(op.deps[0..n], deps[0..n]);
+            op.deps_len = @intCast(n);
+            return .{ .insert = op };
+        },
+        .hide, .show => {
+            const targets = try aa.alloc(Target, v.targetsCount());
+            for (targets, 0..) |*t, i| t.* = v.targetAt(i);
+            var op = doc_mod.VisOp{ .id = v.id, .rank = v.rank, .targets = targets };
+            @memcpy(op.deps[0..n], deps[0..n]);
+            op.deps_len = @intCast(n);
+            return if (v.kind == .hide) .{ .hide = op } else .{ .show = op };
+        },
+    }
+}
+
+/// Every op a replica authors goes through encode -> decode -> apply on a fresh
+/// replica. The decoded frame must carry the whole op (id, rank, deps, anchor,
+/// text, targets): the end state has to match the author's byte for byte.
+fn codecRoundTrip(seed: u64, n_steps: usize) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+
+    var author = try Doc.init(std.testing.allocator, 1, @intCast(n_steps + 64));
+    defer author.deinit();
+    var remote = try Doc.init(std.testing.allocator, 9, @intCast(n_steps + 64));
+    defer remote.deinit();
+
+    var hidden = std.ArrayListUnmanaged(EventId).empty;
+    defer hidden.deinit(aa);
+
+    for (0..n_steps) |_| {
+        const op = try randomLocalOp(aa, &author, &hidden, rand);
+        const bytes = try codec.encode(aa, op);
+        const view = try codec.decode(bytes);
+        try remote.apply(try opFromView(aa, view));
+    }
+
+    const a = try author.snapshotAlloc(aa);
+    const b = try remote.snapshotAlloc(aa);
+    try expectSnapshotsEq(&a, &b);
+}
+
+test "codec: author/encode/decode/apply equals the author (seed sweep)" {
+    const full = std.posix.getenv("V3_FUZZ_FULL") != null;
+    const seeds: u64 = if (full) 100 else 20;
+    const steps: usize = if (full) 200 else 50;
+    var seed: u64 = 1;
+    while (seed <= seeds) : (seed += 1) {
+        try codecRoundTrip(seed, steps);
+    }
+}
+
+// Corrupt a valid frame one byte at a time. `decode` must either reject it or
+// return a view whose slices stay inside the buffer — a panic, an OOB read or a
+// slice past `len` is the failure. This is the hostile-input path the server and
+// JS decoder will see.
+test "codec: corrupted frames never read out of bounds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    var hidden = std.ArrayListUnmanaged(EventId).empty;
+    defer hidden.deinit(aa);
+
+    var seed_prng = std.Random.DefaultPrng.init(7);
+    const op = try randomLocalOp(aa, &doc, &hidden, seed_prng.random());
+    const bytes = try codec.encode(aa, op);
+    defer aa.free(bytes);
+
+    var prng = std.Random.DefaultPrng.init(11);
+    const rand = prng.random();
+    var flips: usize = 0;
+    while (flips < 2_000) : (flips += 1) {
+        const copy = try aa.dupe(u8, bytes);
+        defer aa.free(copy);
+        const n_flips = 1 + rand.uintLessThan(usize, 4);
+        for (0..n_flips) |_| {
+            copy[rand.uintLessThan(usize, copy.len)] = rand.int(u8);
+        }
+
+        const view = codec.decode(copy) catch continue;
+        // Touch every slice the decoder hands back; bounds bugs show up here.
+        var i: usize = 0;
+        while (i < view.depsLen()) : (i += 1) _ = view.depsAt(i);
+        i = 0;
+        while (i < view.targetsCount()) : (i += 1) {
+            const t = view.targetAt(i);
+            try std.testing.expect(t.len > 0);
+        }
+        var sum: u32 = 0;
+        for (view.text) |c| sum +%= c;
+        std.mem.doNotOptimizeAway(sum);
     }
 }

@@ -7,6 +7,15 @@ pub const EventId = ids.EventId;
 /// dynamic before exposing a doc to >64 concurrent unmerged heads.
 pub const MAX_DEPS = 64;
 
+/// Fresh slab, copy old contents, zero the tail. The caller frees the old slab
+/// only once every new slab exists.
+fn growSlab(comptime T: type, a: std.mem.Allocator, old: []T, n: usize) ![]T {
+    const new = try a.alloc(T, n);
+    @memcpy(new[0..old.len], old);
+    @memset(new[old.len..], std.mem.zeroes(T));
+    return new;
+}
+
 pub const Target = struct { id: EventId, len: u32 };
 
 pub const InsertOp = struct {
@@ -150,24 +159,24 @@ pub const Doc = struct {
 
     pub fn init(allocator: std.mem.Allocator, replica: u16, cap: u32) !Doc {
         const c = nextPow2(@max(cap, 64));
+        // errdefer per slab: a failure on slab four must not leak slabs one
+        // through three, and must not free slabs that were never allocated.
         const replica_of = try allocator.alloc(u16, c);
+        errdefer allocator.free(replica_of);
         const seq_of = try allocator.alloc(u32, c);
+        errdefer allocator.free(seq_of);
         const rank_of = try allocator.alloc(u32, c);
+        errdefer allocator.free(rank_of);
         const ch = try allocator.alloc(u16, c);
+        errdefer allocator.free(ch);
         const vis = try allocator.alloc(u8, c);
+        errdefer allocator.free(vis);
         const vis_rank = try allocator.alloc(u32, c);
+        errdefer allocator.free(vis_rank);
         const vis_seq = try allocator.alloc(u32, c);
+        errdefer allocator.free(vis_seq);
         const vis_rep = try allocator.alloc(u16, c);
-        errdefer {
-            allocator.free(replica_of);
-            allocator.free(seq_of);
-            allocator.free(rank_of);
-            allocator.free(ch);
-            allocator.free(vis);
-            allocator.free(vis_rank);
-            allocator.free(vis_seq);
-            allocator.free(vis_rep);
-        }
+        errdefer allocator.free(vis_rep);
         @memset(replica_of, 0);
         @memset(seq_of, 0);
         @memset(rank_of, 0);
@@ -182,13 +191,11 @@ pub const Doc = struct {
 
         const hash_cap = nextPow2(c * 2);
         const h_seq = try allocator.alloc(u32, hash_cap);
+        errdefer allocator.free(h_seq);
         const h_rep = try allocator.alloc(u16, hash_cap);
+        errdefer allocator.free(h_rep);
         const h_val = try allocator.alloc(u32, hash_cap);
-        errdefer {
-            allocator.free(h_seq);
-            allocator.free(h_rep);
-            allocator.free(h_val);
-        }
+        errdefer allocator.free(h_val);
         @memset(h_seq, 0);
         @memset(h_rep, 0);
         @memset(h_val, 0);
@@ -260,8 +267,11 @@ pub const Doc = struct {
     fn hashGrow(self: *Doc) !void {
         const cap = nextPow2(self.hash_cap * 2);
         const seq = try self.allocator.alloc(u32, cap);
+        errdefer self.allocator.free(seq);
         const rep = try self.allocator.alloc(u16, cap);
+        errdefer self.allocator.free(rep);
         const val = try self.allocator.alloc(u32, cap);
+        errdefer self.allocator.free(val);
         @memset(seq, 0);
         @memset(rep, 0);
         @memset(val, 0);
@@ -315,34 +325,69 @@ pub const Doc = struct {
         return .{ .replica = self.replica_of[slot], .seq = self.seq_of[slot] };
     }
 
+    /// Resize every slab. All new slabs are allocated and copied before any old
+    /// one is freed, so a failed grow leaves the document exactly as it was —
+    /// a half-resized slab set would use the wrong capacity and corrupt reads.
     fn grow(self: *Doc, new_cap: u32) !void {
         const a = self.allocator;
-        self.replica_of = try a.realloc(self.replica_of, new_cap);
-        self.seq_of = try a.realloc(self.seq_of, new_cap);
-        self.rank_of = try a.realloc(self.rank_of, new_cap);
-        self.ch = try a.realloc(self.ch, new_cap);
-        self.vis = try a.realloc(self.vis, new_cap);
-        self.treap.setVis(self.vis);
-        self.vis_rank = try a.realloc(self.vis_rank, new_cap);
-        self.vis_seq = try a.realloc(self.vis_seq, new_cap);
-        self.vis_rep = try a.realloc(self.vis_rep, new_cap);
-        const old_cap: usize = @intCast(self.cap);
-        @memset(self.replica_of[old_cap..], 0);
-        @memset(self.seq_of[old_cap..], 0);
-        @memset(self.rank_of[old_cap..], 0);
-        @memset(self.ch[old_cap..], 0);
-        @memset(self.vis[old_cap..], 0);
-        @memset(self.vis_rank[old_cap..], 0);
-        @memset(self.vis_seq[old_cap..], 0);
-        @memset(self.vis_rep[old_cap..], 0);
+        const n: usize = new_cap;
+
+        const replica_of = try growSlab(u16, a, self.replica_of, n);
+        errdefer a.free(replica_of);
+        const seq_of = try growSlab(u32, a, self.seq_of, n);
+        errdefer a.free(seq_of);
+        const rank_of = try growSlab(u32, a, self.rank_of, n);
+        errdefer a.free(rank_of);
+        const ch = try growSlab(u16, a, self.ch, n);
+        errdefer a.free(ch);
+        const vis = try growSlab(u8, a, self.vis, n);
+        errdefer a.free(vis);
+        const vis_rank = try growSlab(u32, a, self.vis_rank, n);
+        errdefer a.free(vis_rank);
+        const vis_seq = try growSlab(u32, a, self.vis_seq, n);
+        errdefer a.free(vis_seq);
+        const vis_rep = try growSlab(u16, a, self.vis_rep, n);
+        errdefer a.free(vis_rep);
         try self.treap.grow(new_cap);
+
+        a.free(self.replica_of);
+        a.free(self.seq_of);
+        a.free(self.rank_of);
+        a.free(self.ch);
+        a.free(self.vis);
+        a.free(self.vis_rank);
+        a.free(self.vis_seq);
+        a.free(self.vis_rep);
+        self.replica_of = replica_of;
+        self.seq_of = seq_of;
+        self.rank_of = rank_of;
+        self.ch = ch;
+        self.vis = vis;
+        self.vis_rank = vis_rank;
+        self.vis_seq = vis_seq;
+        self.vis_rep = vis_rep;
         self.treap.setVis(self.vis);
         self.cap = new_cap;
     }
 
-    fn allocSlot(self: *Doc, rep: u16, seq: u32, rank: u32, c: u16, visible: u8) !u32 {
-        if (self.len + 1 >= self.cap) try self.grow(self.cap * 2);
-        if (self.h_count * 10 >= self.hash_cap * 7) try self.hashGrow();
+    /// Reserve slab and id-index space for `n` slots. `applyInsert` calls this
+    /// once per run so appending the run cannot fail midway; without it an OOM
+    /// on the third char would leave a partial insert that a retry duplicates.
+    fn reserveSlots(self: *Doc, n: usize) !void {
+        const want: u64 = @as(u64, self.len) + n + 1;
+        while (want > self.cap) {
+            const next = std.math.mul(u32, self.cap, 2) catch return error.OutOfMemory;
+            try self.grow(next);
+        }
+        while ((@as(u64, self.h_count) + n) * 10 >= @as(u64, self.hash_cap) * 7) {
+            try self.hashGrow();
+        }
+    }
+
+    /// Append one slot. Capacity is already reserved (`reserveSlots`), so this
+    /// cannot fail and a whole op applies or none of it does.
+    fn allocSlot(self: *Doc, rep: u16, seq: u32, rank: u32, c: u16, visible: u8) u32 {
+        std.debug.assert(self.len + 1 < self.cap);
         const slot = self.len + 1;
         self.len = slot;
         self.replica_of[slot] = rep;
@@ -398,8 +443,8 @@ pub const Doc = struct {
         };
         @memcpy(op.deps[0..deps.len], deps);
         op.deps_len = @intCast(deps.len);
-        self.next_seq += @intCast(text.len);
         try self.apply(.{ .insert = op });
+        self.next_seq += @intCast(text.len);
         return op;
     }
 
@@ -440,7 +485,6 @@ pub const Doc = struct {
             .rank = self.frontierRank(),
             .targets = targets,
         };
-        self.next_seq += 1;
         @memcpy(op.deps[0..deps.len], deps);
         op.deps_len = @intCast(deps.len);
         const tagged: Op = switch (kind) {
@@ -448,6 +492,7 @@ pub const Doc = struct {
             .show => .{ .show = op },
         };
         try self.apply(tagged);
+        self.next_seq += 1;
         return op;
     }
 
@@ -469,8 +514,13 @@ pub const Doc = struct {
                 removed_len += 1;
             }
         }
+        // Reserve everything the op needs before touching the document, so an
+        // allocation failure cannot leave an applied-but-unrecorded op (which a
+        // retry would apply a second time).
         try self.removed_pool.ensureUnusedCapacity(self.allocator, removed_len);
         try self.applied_log.ensureUnusedCapacity(self.allocator, 1);
+        try self.applied_rank.ensureUnusedCapacity(self.allocator, 1);
+        try self.frontier.ensureUnusedCapacity(self.allocator, 1);
         switch (op) {
             .insert => |o| {
                 const first_slot = self.len + 1;
@@ -487,9 +537,9 @@ pub const Doc = struct {
             .show => |o| try self.applyVisRecorded(o, 1, removed_buf[0..removed_len]),
         }
         const op_id = op.id();
-        try self.applied_rank.put(self.allocator, op_id.key(), op.rank());
+        self.applied_rank.putAssumeCapacity(op_id.key(), op.rank());
         for (removed_buf[0..removed_len]) |dep| _ = self.frontier.remove(dep.key());
-        try self.frontier.put(self.allocator, op_id.key(), .{
+        self.frontier.putAssumeCapacity(op_id.key(), .{
             .replica = op_id.replica,
             .seq = op_id.seq,
             .rank = op.rank(),
@@ -513,8 +563,9 @@ pub const Doc = struct {
             cur = self.treap.next(cur);
         }
         var pred = if (cur != 0) self.treap.prev(cur) else self.treap.last();
+        try self.reserveSlots(op.text.len);
         for (op.text, 0..) |c, i| {
-            const slot = try self.allocSlot(
+            const slot = self.allocSlot(
                 op.id.replica,
                 op.id.seq + @as(u32, @intCast(i)),
                 op.rank,
@@ -755,9 +806,10 @@ pub const Doc = struct {
         var doc = try Doc.init(allocator, replica, cap);
         errdefer doc.deinit();
 
+        try doc.reserveSlots(snap.rank.len);
         var i: usize = 0;
         while (i < snap.rank.len) : (i += 1) {
-            const slot = try doc.allocSlot(snap.replica[i], snap.seq[i], snap.rank[i], snap.ch[i], snap.vis[i]);
+            const slot = doc.allocSlot(snap.replica[i], snap.seq[i], snap.rank[i], snap.ch[i], snap.vis[i]);
             doc.treap.insertAfter(doc.treap.last(), slot);
             try doc.applied_rank.put(allocator, eventKey(snap.replica[i], snap.seq[i]), snap.rank[i]);
         }
@@ -1126,4 +1178,160 @@ test "unapply keeps the frontier minimal across concurrent heads" {
     try expectFrontier(&hub, &[_]EventId{ x.id, y.id });
     try std.testing.expectEqual(@as(u32, 1), try hub.unapply(1));
     try expectFrontier(&hub, &[_]EventId{x.id});
+}
+
+test "grows past the initial capacity" {
+    var doc = try Doc.init(std.testing.allocator, 1, 16);
+    defer doc.deinit();
+    var i: u32 = 0;
+    while (i < 100) : (i += 1) _ = try doc.localInsert(doc.visibleLength(), &[_]u16{'a'});
+    try std.testing.expectEqual(@as(u32, 100), doc.visibleLength());
+    try std.testing.expectEqual(@as(u32, 100), doc.totalLength());
+
+    const last = doc.idAt(99) orelse return error.NoId;
+    try std.testing.expectEqual(@as(u32, 100), last.seq);
+    var targets: [8]Target = undefined;
+    _ = try doc.localHide(50, 1, &targets);
+    try std.testing.expectEqual(@as(u32, 99), doc.visibleLength());
+    const last_after = doc.idAt(98) orelse return error.NoId;
+    try std.testing.expect(last_after.seq != 0);
+}
+
+test "apply failures do not mutate the document" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const base = try doc.localInsert(0, &[_]u16{'a'});
+    const before = doc.totalLength();
+
+    var missing_dep = InsertOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 2,
+        .anchor = null,
+        .text = &[_]u16{'x'},
+    };
+    missing_dep.deps[0] = .{ .replica = 99, .seq = 1 };
+    missing_dep.deps_len = 1;
+    try std.testing.expectError(error.MissingDep, doc.apply(.{ .insert = missing_dep }));
+    try std.testing.expectEqual(before, doc.totalLength());
+
+    var missing_anchor = InsertOp{
+        .id = .{ .replica = 2, .seq = 2 },
+        .rank = 2,
+        .anchor = .{ .replica = 99, .seq = 1 },
+        .text = &[_]u16{'y'},
+    };
+    missing_anchor.deps[0] = base.id;
+    missing_anchor.deps_len = 1;
+    try std.testing.expectError(error.MissingAnchor, doc.apply(.{ .insert = missing_anchor }));
+    try std.testing.expectEqual(before, doc.totalLength());
+
+    var missing_target = VisOp{
+        .id = .{ .replica = 2, .seq = 3 },
+        .rank = 2,
+        .targets = &[_]Target{.{ .id = .{ .replica = 99, .seq = 1 }, .len = 1 }},
+    };
+    missing_target.deps[0] = base.id;
+    missing_target.deps_len = 1;
+    try std.testing.expectError(error.MissingTarget, doc.apply(.{ .hide = missing_target }));
+    try std.testing.expectEqual(before, doc.totalLength());
+
+    try std.testing.expectError(error.EmptyInsert, doc.localInsert(0, &[_]u16{}));
+    try std.testing.expectError(error.OutOfBounds, doc.localInsert(99, &[_]u16{'z'}));
+    var hbuf: [4]Target = undefined;
+    try std.testing.expectError(error.EmptyHide, doc.localHide(0, 0, &hbuf));
+}
+
+test "unapply(0) is a no-op and a restored doc has nothing to unapply" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{'a'});
+    try std.testing.expectEqual(@as(u32, 0), try doc.unapply(0));
+    try expectRender(&doc, "a");
+
+    var snap = try doc.snapshotAlloc(std.testing.allocator);
+    defer snap.deinit();
+    var restored = try Doc.fromSnapshot(std.testing.allocator, &snap, 2);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(u32, 0), try restored.unapply(1));
+    try expectRender(&restored, "a");
+}
+
+test "frontier deps are emitted in key order" {
+    var base_doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer base_doc.deinit();
+    const base = try base_doc.localInsert(0, &[_]u16{'a'});
+
+    var x_doc = try Doc.init(std.testing.allocator, 10, 64);
+    defer x_doc.deinit();
+    try x_doc.apply(.{ .insert = base });
+    const x = try x_doc.localInsert(1, &[_]u16{'x'});
+
+    var y_doc = try Doc.init(std.testing.allocator, 2, 64);
+    defer y_doc.deinit();
+    try y_doc.apply(.{ .insert = base });
+    const y = try y_doc.localInsert(1, &[_]u16{'y'});
+
+    var hub = try Doc.init(std.testing.allocator, 99, 64);
+    defer hub.deinit();
+    try hub.apply(.{ .insert = base });
+    try hub.apply(.{ .insert = x });
+    try hub.apply(.{ .insert = y });
+
+    const op = try hub.localInsert(0, &[_]u16{'z'});
+    try std.testing.expectEqual(@as(u8, 2), op.deps_len);
+    try std.testing.expectEqual(@as(u16, 2), op.deps[0].replica);
+    try std.testing.expectEqual(@as(u16, 10), op.deps[1].replica);
+}
+
+test "a partially missing hide does not make half its targets invisible" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c', 'd' });
+
+    const targets = [_]Target{
+        .{ .id = .{ .replica = 1, .seq = 1 }, .len = 2 },
+        .{ .id = .{ .replica = 1, .seq = 99 }, .len = 1 },
+    };
+    var op = VisOp{ .id = .{ .replica = 2, .seq = 1 }, .rank = 2, .targets = &targets };
+    op.deps[0] = .{ .replica = 1, .seq = 1 };
+    op.deps_len = 1;
+
+    try std.testing.expectError(error.MissingTarget, doc.apply(.{ .hide = op }));
+    // The first target exists and was already validated, but nothing may flip.
+    try expectRender(&doc, "abcd");
+    try std.testing.expectEqual(@as(u32, 4), doc.visibleLength());
+    // The op was not recorded, so a corrected retry still applies.
+    var fixed = VisOp{ .id = op.id, .rank = op.rank, .targets = &[_]Target{
+        .{ .id = .{ .replica = 1, .seq = 1 }, .len = 2 },
+    } };
+    fixed.deps_len = 0;
+    try doc.apply(.{ .hide = fixed });
+    try expectRender(&doc, "cd");
+}
+
+test "OOM while applying a run leaves the document unchanged" {
+    // Sweep which allocation fails: the slab grow, the id-index grow, or the
+    // frontier map. Before the run was reserved up front, a failure between two
+    // chars of one insert left the earlier chars visible while the op was never
+    // recorded, so the retry duplicated them.
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        const a = fa.allocator();
+        var doc = Doc.init(a, 1, 8) catch continue;
+        defer doc.deinit();
+
+        // Larger than the 64-slot minimum, so the run needs two grows.
+        const text = [_]u16{'a'} ** 200;
+        if (doc.localInsert(0, &text)) |_| {
+            try std.testing.expectEqual(@as(u32, 200), doc.totalLength());
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(u32, 0), doc.totalLength());
+            // The clock must not move either: the next op reuses the id.
+            var snap = try doc.snapshotAlloc(std.testing.allocator);
+            defer snap.deinit();
+            try std.testing.expectEqual(@as(u32, 1), snap.next_seq);
+        }
+    }
 }
