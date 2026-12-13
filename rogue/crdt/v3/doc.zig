@@ -65,8 +65,23 @@ pub const Op = union(enum) {
 };
 
 pub const VisUndo = struct { slot: u32, vis: u8, rank: u32, seq: u32, rep: u16 };
-pub const InsertRec = struct { op: InsertOp, first_slot: u32 };
-pub const VisRec = struct { op: VisOp, undo: []VisUndo };
+pub const InsertRec = struct {
+    id: EventId,
+    deps: [MAX_DEPS]EventId = undefined,
+    deps_len: u8 = 0,
+    text_len: u32,
+    first_slot: u32,
+    /// Bit i is set when deps[i] was a frontier head when this op was applied.
+    removed_mask: u64 = 0,
+};
+pub const VisRec = struct {
+    id: EventId,
+    deps: [MAX_DEPS]EventId = undefined,
+    deps_len: u8 = 0,
+    undo: []VisUndo,
+    /// Bit i is set when deps[i] was a frontier head when this op was applied.
+    removed_mask: u64 = 0,
+};
 pub const Applied = union(enum) { insert: InsertRec, vis: VisRec };
 
 fn nextPow2(n: u32) u32 {
@@ -444,15 +459,30 @@ pub const Doc = struct {
         for (op.deps()) |dep| {
             if (!self.applied_rank.contains(dep.key())) return error.MissingDep;
         }
+        const deps = op.deps();
+        var removed_mask: u64 = 0;
+        for (deps, 0..) |dep, i| {
+            if (i < 64 and self.frontier.contains(dep.key())) {
+                removed_mask |= @as(u64, 1) << @intCast(i);
+            }
+        }
         try self.applied_log.ensureUnusedCapacity(self.allocator, 1);
         switch (op) {
             .insert => |o| {
                 const first_slot = self.len + 1;
                 try self.applyInsert(o);
-                self.applied_log.appendAssumeCapacity(.{ .insert = .{ .op = o, .first_slot = first_slot } });
+                var rec = InsertRec{
+                    .id = o.id,
+                    .text_len = @intCast(o.text.len),
+                    .first_slot = first_slot,
+                    .removed_mask = removed_mask,
+                };
+                rec.deps_len = @intCast(deps.len);
+                @memcpy(rec.deps[0..deps.len], deps);
+                self.applied_log.appendAssumeCapacity(.{ .insert = rec });
             },
-            .hide => |o| try self.applyVisRecorded(o, 0),
-            .show => |o| try self.applyVisRecorded(o, 1),
+            .hide => |o| try self.applyVisRecorded(o, 0, removed_mask),
+            .show => |o| try self.applyVisRecorded(o, 1, removed_mask),
         }
         const op_id = op.id();
         try self.applied_rank.put(self.allocator, op_id.key(), op.rank());
@@ -519,7 +549,7 @@ pub const Doc = struct {
         }
     }
 
-    fn applyVisRecorded(self: *Doc, op: VisOp, visible: u8) !void {
+    fn applyVisRecorded(self: *Doc, op: VisOp, visible: u8, removed_mask: u64) !void {
         var total: usize = 0;
         for (op.targets) |t| total += t.len;
         const undo = try self.allocator.alloc(VisUndo, total);
@@ -541,12 +571,16 @@ pub const Doc = struct {
             }
         }
         try self.applyVis(op, visible);
-        self.applied_log.appendAssumeCapacity(.{ .vis = .{ .op = op, .undo = undo } });
+        const deps = op.depsSlice();
+        var rec = VisRec{ .id = op.id, .undo = undo, .removed_mask = removed_mask };
+        rec.deps_len = @intCast(deps.len);
+        @memcpy(rec.deps[0..deps.len], deps);
+        self.applied_log.appendAssumeCapacity(.{ .vis = rec });
     }
 
     /// Un-apply the last `n` applied events. This is the v2 `revertTail` shape:
     /// the caller drives the ordered replay; this only moves state.
-    pub fn unapply(self: *Doc, n: u32) u32 {
+    pub fn unapply(self: *Doc, n: u32) !u32 {
         const k: usize = @min(@as(usize, n), self.applied_log.items.len);
         var removed: u32 = 0;
         while (removed < k) : (removed += 1) {
@@ -554,9 +588,9 @@ pub const Doc = struct {
             const rec = self.applied_log.items[i];
             self.applied_log.items.len = i;
             switch (rec) {
-                .insert => |r| self.unapplyInsert(r),
+                .insert => |r| try self.unapplyInsert(r),
                 .vis => |r| {
-                    self.unapplyVis(r);
+                    try self.unapplyVis(r);
                     self.allocator.free(r.undo);
                 },
             }
@@ -564,20 +598,20 @@ pub const Doc = struct {
         return removed;
     }
 
-    fn unapplyInsert(self: *Doc, rec: InsertRec) void {
-        const n: u32 = @intCast(rec.op.text.len);
+    fn unapplyInsert(self: *Doc, rec: InsertRec) !void {
+        const n = rec.text_len;
         const first = rec.first_slot;
         // Any later op has already been reverted, so this run is the last slots.
-        std.debug.assert(n > 0 and first + n - 1 == self.len);
+        if (n == 0 or first + n - 1 != self.len) return error.InvalidUnapply;
         const idx = self.treap.indexOf(first);
         self.treap.removeRange(idx, n);
         self.len = first - 1;
         self.rebuildHash();
-        _ = self.applied_rank.remove(rec.op.id.key());
-        self.restoreFrontier(rec.op.depsSlice(), rec.op.id);
+        _ = self.applied_rank.remove(rec.id.key());
+        try self.restoreFrontier(rec.deps[0..rec.deps_len], rec.removed_mask, rec.id);
     }
 
-    fn unapplyVis(self: *Doc, rec: VisRec) void {
+    fn unapplyVis(self: *Doc, rec: VisRec) !void {
         for (rec.undo) |u| {
             self.vis[u.slot] = u.vis;
             self.vis_rank[u.slot] = u.rank;
@@ -585,19 +619,24 @@ pub const Doc = struct {
             self.vis_rep[u.slot] = u.rep;
             self.treap.updateVis(u.slot);
         }
-        _ = self.applied_rank.remove(rec.op.id.key());
-        self.restoreFrontier(rec.op.depsSlice(), rec.op.id);
+        _ = self.applied_rank.remove(rec.id.key());
+        try self.restoreFrontier(rec.deps[0..rec.deps_len], rec.removed_mask, rec.id);
     }
 
-    fn restoreFrontier(self: *Doc, deps: []const EventId, removed_id: EventId) void {
+    /// Restore exactly the deps that were frontier heads when the op applied.
+    /// Re-adding every dep can leave an ancestor in the frontier, which is not
+    /// the minimal head set of the surviving prefix.
+    fn restoreFrontier(self: *Doc, deps: []const EventId, mask: u64, removed_id: EventId) !void {
         _ = self.frontier.remove(removed_id.key());
-        for (deps) |dep| {
+        for (deps, 0..) |dep, i| {
+            if (i >= 64) break;
+            if ((mask & (@as(u64, 1) << @intCast(i))) == 0) continue;
             const rank = self.applied_rank.get(dep.key()) orelse continue;
-            self.frontier.put(self.allocator, dep.key(), .{
+            try self.frontier.put(self.allocator, dep.key(), .{
                 .replica = dep.replica,
                 .seq = dep.seq,
                 .rank = rank,
-            }) catch {};
+            });
         }
     }
 
@@ -1010,21 +1049,21 @@ test "unapply undoes inserts, hides and shows" {
     _ = try doc.localShow(&[_]Target{.{ .id = b, .len = 1 }});
     try expectRender(&doc, "abc");
 
-    try std.testing.expectEqual(@as(u32, 1), doc.unapply(1)); // show
+    try std.testing.expectEqual(@as(u32, 1), try doc.unapply(1)); // show
     try expectRender(&doc, "ac");
-    try std.testing.expectEqual(@as(u32, 1), doc.unapply(1)); // hide
+    try std.testing.expectEqual(@as(u32, 1), try doc.unapply(1)); // hide
     try expectRender(&doc, "abc");
-    try std.testing.expectEqual(@as(u32, 1), doc.unapply(1)); // insert
+    try std.testing.expectEqual(@as(u32, 1), try doc.unapply(1)); // insert
     try expectRender(&doc, "");
     try std.testing.expectEqual(@as(u32, 0), doc.totalLength());
-    try std.testing.expectEqual(@as(u32, 0), doc.unapply(5));
+    try std.testing.expectEqual(@as(u32, 0), try doc.unapply(5));
 }
 
 test "unapply restores the frontier and allows re-apply" {
     var doc = try Doc.init(std.testing.allocator, 1, 64);
     defer doc.deinit();
     const a = try doc.localInsert(0, &[_]u16{'a'});
-    try std.testing.expectEqual(@as(u32, 1), doc.unapply(1));
+    try std.testing.expectEqual(@as(u32, 1), try doc.unapply(1));
     try std.testing.expectEqual(@as(u32, 0), doc.visibleLength());
     try doc.apply(.{ .insert = a });
     try expectRender(&doc, "a");
@@ -1035,7 +1074,7 @@ test "unapply restores deps for the next local op" {
     defer doc.deinit();
     const a = try doc.localInsert(0, &[_]u16{'a'});
     _ = try doc.localInsert(1, &[_]u16{'b'});
-    try std.testing.expectEqual(@as(u32, 1), doc.unapply(1));
+    try std.testing.expectEqual(@as(u32, 1), try doc.unapply(1));
 
     const c = try doc.localInsert(1, &[_]u16{'c'});
     try std.testing.expectEqual(@as(u16, 1), c.id.replica);
@@ -1044,4 +1083,39 @@ test "unapply restores deps for the next local op" {
     try std.testing.expectEqual(@as(u8, 1), c.deps_len);
     try std.testing.expect(c.deps[0].eql(a.id));
     try expectRender(&doc, "ac");
+}
+
+fn expectFrontier(doc: *Doc, expected: []const EventId) !void {
+    try std.testing.expectEqual(expected.len, doc.frontier.count());
+    for (expected) |id| try std.testing.expect(doc.frontier.contains(id.key()));
+}
+
+test "unapply keeps the frontier minimal across concurrent heads" {
+    var base_doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer base_doc.deinit();
+    const base = try base_doc.localInsert(0, &[_]u16{'a'});
+
+    var x_doc = try Doc.init(std.testing.allocator, 10, 64);
+    defer x_doc.deinit();
+    try x_doc.apply(.{ .insert = base });
+    const x = try x_doc.localInsert(1, &[_]u16{'x'});
+
+    var y_doc = try Doc.init(std.testing.allocator, 20, 64);
+    defer y_doc.deinit();
+    try y_doc.apply(.{ .insert = base });
+    const y = try y_doc.localInsert(1, &[_]u16{'y'});
+    const y2 = try y_doc.localInsert(2, &[_]u16{'z'});
+
+    var hub = try Doc.init(std.testing.allocator, 99, 64);
+    defer hub.deinit();
+    try hub.apply(.{ .insert = base });
+    try hub.apply(.{ .insert = x });
+    try hub.apply(.{ .insert = y });
+    try hub.apply(.{ .insert = y2 });
+
+    try expectFrontier(&hub, &[_]EventId{ x.id, y2.id });
+    try std.testing.expectEqual(@as(u32, 1), try hub.unapply(1));
+    try expectFrontier(&hub, &[_]EventId{ x.id, y.id });
+    try std.testing.expectEqual(@as(u32, 1), try hub.unapply(1));
+    try expectFrontier(&hub, &[_]EventId{x.id});
 }
