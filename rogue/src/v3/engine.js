@@ -26,6 +26,9 @@ const E_OVERFLOW = -7
 const E_UNKNOWN_ID = -8
 const E_INVALID_RANGE = -9
 const E_TOO_MANY_DEPS = -10
+const E_TOO_MANY_OPS = -11
+const E_SEQ_OUT_OF_RANGE = -12
+const E_BAD_UNWIND = -13
 
 const E_NAMES = new Map([
   [-1, 'invalid'],
@@ -38,6 +41,9 @@ const E_NAMES = new Map([
   [E_UNKNOWN_ID, 'unknown_id'],
   [E_INVALID_RANGE, 'invalid_range'],
   [E_TOO_MANY_DEPS, 'too_many_deps'],
+  [E_TOO_MANY_OPS, 'too_many_ops'],
+  [E_SEQ_OUT_OF_RANGE, 'seq_out_of_range'],
+  [E_BAD_UNWIND, 'bad_unwind'],
 ])
 
 /** A parkable payload: a dependency has not arrived yet. */

@@ -600,9 +600,11 @@ pub const Doc = struct {
     /// already-applied op in the batch is skipped, not counted — and on any
     /// error the document is restored exactly, so a payload is all-or-nothing.
     pub fn apply(self: *Doc, multi: MultiOp) !u32 {
-        // A payload lands atomically, so its first op being applied means the
-        // whole payload did: redelivery costs one lookup.
-        if (self.isApplied(multi.id())) return 0;
+        // A payload lands atomically, so both ends applied means the whole unit
+        // did. The tail check is required, not paranoid: `unapply(n)` is
+        // event-granular, so a caller can leave a payload half-applied, and then
+        // only the missing suffix may be re-applied.
+        if (self.isApplied(multi.id()) and self.isApplied(multi.ops[multi.ops.len - 1].id())) return 0;
         var applied: u32 = 0;
         for (multi.ops, 0..) |_, i| {
             const did = self.applyOne(&multi.ops[i]) catch |err| {
@@ -794,7 +796,6 @@ pub const Doc = struct {
         while (removed < k) : (removed += 1) {
             const i = self.applied_log.items.len - 1;
             const rec = self.applied_log.items[i];
-            self.applied_log.items.len = i;
             switch (rec) {
                 .insert => |r| try self.unapplyInsert(r),
                 .vis => |r| {
@@ -802,6 +803,9 @@ pub const Doc = struct {
                     self.allocator.free(r.undo);
                 },
             }
+            // Pop only once the fold matches again: a defensive error must not
+            // leave the log describing a document it no longer describes.
+            self.applied_log.items.len = i;
         }
         return removed;
     }
@@ -811,6 +815,8 @@ pub const Doc = struct {
         const first = rec.first_slot;
         // Any later op has already been reverted, so this run is the last slots.
         if (n == 0 or first + n - 1 != self.len) return error.InvalidUnapply;
+        if (rec.removed_len > self.removed_pool.items.len) return error.InvalidUnapply;
+        if (@as(usize, self.frontier_len) - 1 + rec.removed_len > MAX_DEPS) return error.InvalidUnapply;
         const idx = self.treap.indexOf(first);
         self.treap.removeRange(idx, n);
         self.len = first - 1;
@@ -911,6 +917,26 @@ pub const Doc = struct {
 
     pub const VisBounds = struct { min: u32, max: u32 };
 
+    /// Slot span of a vis op's targets. Every target's `len` comes off the wire
+    /// and is only checked for `!= 0`, so it must be validated against the run
+    /// before it becomes a slot index.
+    fn visTargetSpan(self: *Doc, vis: VisOp) !struct { first: u32, last: u32 } {
+        if (vis.targets.len == 0) return error.InvalidOp;
+        var first: u32 = 0;
+        var last: u32 = 0;
+        for (vis.targets) |t| {
+            if (t.len == 0) return error.InvalidOp;
+            const end_seq = @as(u64, t.id.seq) + t.len - 1;
+            if (end_seq > std.math.maxInt(u32)) return error.InvalidOp;
+            const s0 = self.slotOf(t.id.replica, t.id.seq);
+            const s1 = self.slotOf(t.id.replica, @intCast(end_seq));
+            if (s0 == 0 or s1 == 0) return error.MissingTarget;
+            if (first == 0) first = s0;
+            last = s1;
+        }
+        return .{ .first = first, .last = last };
+    }
+
     /// The visible index range an op can change, valid before *and* after it
     /// applies (v2's `visIxBounds`): the op's own slots when they are visible,
     /// otherwise the visible neighbours bracketing them. The JS layer turns this
@@ -935,16 +961,14 @@ pub const Doc = struct {
                 }
             },
             .hide => |vis| {
-                if (vis.targets.len == 0) return error.InvalidOp;
-                first = self.slotOf(vis.targets[0].id.replica, vis.targets[0].id.seq);
-                const t = vis.targets[vis.targets.len - 1];
-                last = self.slotOf(t.id.replica, t.id.seq) + t.len - 1;
+                const span = try self.visTargetSpan(vis);
+                first = span.first;
+                last = span.last;
             },
             .show => |vis| {
-                if (vis.targets.len == 0) return error.InvalidOp;
-                first = self.slotOf(vis.targets[0].id.replica, vis.targets[0].id.seq);
-                const t = vis.targets[vis.targets.len - 1];
-                last = self.slotOf(t.id.replica, t.id.seq) + t.len - 1;
+                const span = try self.visTargetSpan(vis);
+                first = span.first;
+                last = span.last;
             },
         }
         if (first == 0) return .{ .min = 0, .max = vis_len - 1 };
@@ -1950,4 +1974,50 @@ test "op bounds name the region a payload changes" {
     const after = try doc.opVisBounds(&Op{ .hide = hide });
     try std.testing.expectEqual(@as(u32, 0), after.min);
     try std.testing.expectEqual(@as(u32, 1), after.max);
+}
+
+test "redelivery after a partial unapply re-applies the missing ops" {
+    // `unapply(n)` is event-granular, so a payload can be left half-applied.
+    // The redelivery fast path used to assume "first op applied means the unit
+    // landed" and silently dropped the tail.
+    var author = try Doc.init(std.testing.allocator, 1, 64);
+    defer author.deinit();
+    const op1 = try author.localInsert(0, &[_]u16{'a'});
+    const op2 = try author.localInsert(1, &[_]u16{'x'});
+    const batch = [_]Op{ .{ .insert = op1 }, .{ .insert = op2 } };
+
+    var other = try Doc.init(std.testing.allocator, 2, 64);
+    defer other.deinit();
+    try std.testing.expectEqual(@as(u32, 2), try other.apply(MultiOp.init(&batch)));
+    try expectRender(&other, "ax");
+
+    try std.testing.expectEqual(@as(u32, 1), try other.unapply(1));
+    try expectRender(&other, "a");
+
+    // The same payload must put op2 back.
+    try std.testing.expectEqual(@as(u32, 1), try other.apply(MultiOp.init(&batch)));
+    try expectRender(&other, "ax");
+}
+
+test "op bounds reject a target length past the run" {
+    // `len` is wire input: it is not validated against the run, so a crafted
+    // value used to flow straight into a slot index.
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
+
+    const b = EventId{ .replica = 1, .seq = 2 };
+    var hide = VisOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 99,
+        .targets = &[_]Target{.{ .id = b, .len = 0xffffffff }},
+    };
+    hide.deps[0] = .{ .replica = 1, .seq = 1 };
+    hide.deps_len = 1;
+    // seq + len - 1 overflows a u32 slot index.
+    try std.testing.expectError(error.InvalidOp, doc.opVisBounds(&Op{ .hide = hide }));
+
+    // In range but past the run: the end slot does not exist.
+    hide.targets = &[_]Target{.{ .id = b, .len = 5 }};
+    try std.testing.expectError(error.MissingTarget, doc.opVisBounds(&Op{ .hide = hide }));
 }

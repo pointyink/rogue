@@ -38,6 +38,9 @@ pub const E_OVERFLOW: i32 = -7;
 pub const E_UNKNOWN_ID: i32 = -8;
 pub const E_INVALID_RANGE: i32 = -9;
 pub const E_TOO_MANY_DEPS: i32 = -10;
+pub const E_TOO_MANY_OPS: i32 = -11;
+pub const E_SEQ_OUT_OF_RANGE: i32 = -12;
+pub const E_BAD_UNWIND: i32 = -13;
 
 /// 1 MB of payload (or UTF-16 text) in, 8 MB of render/snapshot out. Both are
 /// static pages of linear memory, so `v3_used_bytes` excludes them, exactly
@@ -112,10 +115,15 @@ fn status(err: anyerror) i32 {
         error.MissingDep => E_MISSING_DEP,
         error.MissingAnchor => E_MISSING_ANCHOR,
         error.MissingTarget => E_MISSING_TARGET,
-        error.OutOfMemory, error.SeqOutOfRange => E_OOM,
+        error.OutOfMemory => E_OOM,
+        // A backlog past SEQ_WINDOW is a resync signal, not memory exhaustion.
+        error.SeqOutOfRange => E_SEQ_OUT_OF_RANGE,
         error.UnknownId => E_UNKNOWN_ID,
         error.InvalidRange => E_INVALID_RANGE,
-        error.TooManyDeps, error.TooManyTargets => E_TOO_MANY_DEPS,
+        error.TooManyDeps => E_TOO_MANY_DEPS,
+        // A local target buffer that was too small, not a frontier ceiling.
+        error.TooManyTargets => E_OVERFLOW,
+        error.TooManyOps => E_TOO_MANY_OPS,
         else => E_INVALID,
     };
 }
@@ -160,9 +168,11 @@ export fn v3_init(replica: u16, cap: u32) i32 {
     if (replica == 0) return E_INVALID;
     if (doc) |d| {
         d.deinit();
-        counting.child.destroy(d);
+        counting.allocator().destroy(d);
         doc = null;
     }
+    // Re-init drops the previous call arena rather than leaking its chunks.
+    arena.deinit();
     arena = std.heap.ArenaAllocator.init(counting.allocator());
     const d = counting.allocator().create(Doc) catch return E_OOM;
     d.* = Doc.init(counting.allocator(), replica, cap) catch {
@@ -180,11 +190,13 @@ export fn v3_deinit() void {
         counting.allocator().destroy(d);
         doc = null;
     }
+    arena.deinit();
     arena = std.heap.ArenaAllocator.init(counting.allocator());
     out_len = 0;
 }
 
-/// Grow to hold at least `chars` characters before a large paste or load.
+/// Reserve room for `chars` **additional** characters (the doc sizes to
+/// `len + chars + 1`), for a large paste or a load that knows its size.
 export fn v3_reserve(chars: u32) i32 {
     const d = doc orelse return E_STATE;
     d.reserveSlots(chars) catch |e| return status(e);
@@ -217,7 +229,9 @@ fn decodePayload(a: std.mem.Allocator, bytes: []const u8) ![]Op {
         off += try codec.frameLen(bytes[off..]);
         count += 1;
     }
-    if (count == 0 or count > 256) return error.InvalidOp;
+    // A frame is at least its 64-byte header, so this is the most the buffer
+    // can hold. Anything larger is malformed, not "too many ops to chunk".
+    if (count == 0 or count > in_cap / 64) return error.TooManyOps;
 
     const ops = try a.alloc(Op, count);
     off = 0;
@@ -275,7 +289,7 @@ export fn v3_apply(len: u32) i32 {
 /// desync the caller).
 export fn v3_unapply(n: u32) i32 {
     const d = doc orelse return E_STATE;
-    if (n > d.appliedCount()) return E_INVALID;
+    if (n > d.appliedCount()) return E_BAD_UNWIND;
     const removed = d.unapply(n) catch |e| return status(e);
     return @intCast(removed);
 }
@@ -324,7 +338,8 @@ export fn v3_show(len: u32) i32 {
     const d = doc orelse return E_STATE;
     if (len < 4 or len > in_cap) return E_INVALID;
     const count = std.mem.readInt(u32, in_buf[0..4], .little);
-    if (count == 0 or 4 + @as(usize, count) * 12 > len) return E_INVALID;
+    // u64: on wasm32 `usize` is u32 and `count * 12` can wrap past the guard.
+    if (count == 0 or 4 + @as(u64, count) * 12 > len) return E_INVALID;
 
     _ = arena.reset(.retain_capacity);
     const targets = arena.allocator().alloc(Target, count) catch return E_OOM;
@@ -479,8 +494,10 @@ test "abi: a payload with a missing dep applies nothing" {
     op.deps[0] = .{ .replica = 7, .seq = 7 }; // never applied
     op.deps_len = 1;
 
-    _ = arena.reset(.retain_capacity);
-    const frame = try codec.encode(arena.allocator(), .{ .insert = op });
+    // Encode with a local arena: the module's arena is reset by v3_init.
+    var local = std.heap.ArenaAllocator.init(testing.allocator);
+    defer local.deinit();
+    const frame = try codec.encode(local.allocator(), .{ .insert = op });
 
     try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
     defer v3_deinit();
@@ -509,5 +526,65 @@ test "abi: hide emits a frame and unapply refuses more than the log holds" {
     try testing.expectEqual(@as(u32, 3), v3_vis_len());
     try testing.expectEqual(@as(i32, 1), v3_unapply(1));
     try testing.expectEqual(@as(u32, 0), v3_vis_len());
-    try testing.expectEqual(E_INVALID, v3_unapply(1));
+    try testing.expectEqual(E_BAD_UNWIND, v3_unapply(1));
+}
+
+test "abi: show, ranged render, op bounds and the counters" {
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+
+    writeText(&[_]u16{ 'a', 'b', 'c' });
+    try testing.expect(v3_insert(0, 3) > 0);
+    const before = v3_used_bytes();
+    try testing.expect(before > 0);
+
+    const b_id = packId(.{ .replica = 1, .seq = 2 });
+    try testing.expectEqual(@as(i32, 1), v3_vis_ix(b_id));
+
+    // Ranged render is inclusive; the endpoints are packed ids.
+    const a_id = packId(.{ .replica = 1, .seq = 1 });
+    const c_id = packId(.{ .replica = 1, .seq = 3 });
+    const ranged = v3_render_range(a_id, c_id);
+    try testing.expectEqual(@as(i32, 6), ranged);
+    const text = try readOut(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'a', 'b', 'c' }, text);
+
+    // Bounds of a hide payload, before it is applied, name the target.
+    _ = arena.reset(.retain_capacity);
+    var hide = doc_mod.VisOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 99,
+        .targets = &[_]Target{.{ .id = .{ .replica = 1, .seq = 2 }, .len = 1 }},
+    };
+    hide.deps[0] = .{ .replica = 1, .seq = 1 };
+    hide.deps_len = 1;
+    const hide_frame = try codec.encode(arena.allocator(), .{ .hide = hide });
+    @memcpy(in_buf[0..hide_frame.len], hide_frame);
+    try testing.expectEqual(@as(i32, 8), v3_op_bounds(@intCast(hide_frame.len)));
+    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, out_buf[0..4], .little));
+    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, out_buf[4..8], .little));
+
+    // A crafted target length is rejected, not turned into a slot index.
+    hide.targets = &[_]Target{.{ .id = .{ .replica = 1, .seq = 2 }, .len = 0xffffffff }};
+    const bad = try codec.encode(arena.allocator(), .{ .hide = hide });
+    @memcpy(in_buf[0..bad.len], bad);
+    try testing.expectEqual(E_INVALID, v3_op_bounds(@intCast(bad.len)));
+
+    // The show path: hide then show re-reveals.
+    const hide_len = v3_hide(1, 1);
+    try testing.expect(hide_len > 0);
+    try testing.expectEqual(@as(u32, 2), v3_vis_len());
+
+    var show_body: [16]u8 = undefined;
+    std.mem.writeInt(u32, show_body[0..4], 1, .little);
+    std.mem.writeInt(u64, show_body[4..12], b_id, .little);
+    std.mem.writeInt(u32, show_body[12..16], 1, .little);
+    @memcpy(in_buf[0..16], &show_body);
+    try testing.expect(v3_show(16) > 0);
+    try testing.expectEqual(@as(u32, 3), v3_vis_len());
+
+    try testing.expect(v3_reserve(1000) == 0);
+    try testing.expectEqual(@as(u32, 3), v3_total_len());
+    try testing.expect(v3_used_bytes() >= before);
 }

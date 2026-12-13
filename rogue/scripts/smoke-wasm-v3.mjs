@@ -99,7 +99,7 @@ expect(a.apply(f4), 0, "duplicate payload");
 const removed = a.e.v3_unapply(1);
 expect(removed, 1, "unapply the hide");
 expect(a.render(), "hello, world", "replica 1 after unapply");
-expect(a.e.v3_unapply(99), -1, "unapply past the log fails");
+expect(a.e.v3_unapply(99), -13, "unapply past the log fails (E_BAD_UNWIND)");
 
 // A fresh replica can be built entirely from the frames.
 const c = await load();
