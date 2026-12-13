@@ -1335,3 +1335,62 @@ test "OOM while applying a run leaves the document unchanged" {
         }
     }
 }
+
+test "insert positions index the visible text, not the slab" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c', 'd' });
+
+    var buf: [8]Target = undefined;
+    _ = try doc.localHide(1, 2, &buf); // b, c hidden
+    try expectRender(&doc, "ad");
+
+    _ = try doc.localInsert(1, &[_]u16{'X'});
+    try expectRender(&doc, "aXd");
+    _ = try doc.localInsert(2, &[_]u16{'Y'});
+    try expectRender(&doc, "aXYd");
+    _ = try doc.localInsert(0, &[_]u16{'Z'});
+    try expectRender(&doc, "ZaXYd");
+    _ = try doc.localInsert(5, &[_]u16{'!'});
+    try expectRender(&doc, "ZaXYd!");
+}
+
+test "a local op after a merge outranks everything it saw" {
+    var a = try Doc.init(std.testing.allocator, 1, 64);
+    defer a.deinit();
+    const first = try a.localInsert(0, &[_]u16{'a'});
+    try std.testing.expectEqual(@as(u32, 1), first.rank);
+
+    var b = try Doc.init(std.testing.allocator, 2, 64);
+    defer b.deinit();
+    try b.apply(.{ .insert = first });
+    const second = try b.localInsert(1, &[_]u16{'b'});
+    // b saw rank 1, so its own op is rank 2, not rank 1 with a tiebreak.
+    try std.testing.expectEqual(@as(u32, 2), second.rank);
+
+    try a.apply(.{ .insert = second });
+    const third = try a.localInsert(0, &[_]u16{'c'});
+    try std.testing.expectEqual(@as(u32, 3), third.rank);
+}
+
+test "more than MAX_DEPS concurrent heads fails loudly" {
+    // The prototype ceiling is 64. Exceeding it must be an error, never a
+    // silently truncated dep list (which would drop causality).
+    var base = try Doc.init(std.testing.allocator, 1, 64);
+    defer base.deinit();
+    const root = try base.localInsert(0, &[_]u16{'r'});
+
+    var hub = try Doc.init(std.testing.allocator, 2, 256);
+    defer hub.deinit();
+    try hub.apply(.{ .insert = root });
+
+    var r: u16 = 10;
+    while (r < 10 + MAX_DEPS + 1) : (r += 1) {
+        var branch = try Doc.init(std.testing.allocator, r, 64);
+        defer branch.deinit();
+        try branch.apply(.{ .insert = root });
+        const op = try branch.localInsert(1, &[_]u16{'x'});
+        try hub.apply(.{ .insert = op });
+    }
+    try std.testing.expectError(error.TooManyDeps, hub.localInsert(0, &[_]u16{'z'}));
+}
