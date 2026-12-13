@@ -63,19 +63,21 @@ pub const Op = union(enum) {
     hide: VisOp,
     show: VisOp,
 
-    pub fn id(self: Op) EventId {
-        return switch (self) {
-            .insert => |o| o.id,
-            .hide => |o| o.id,
-            .show => |o| o.id,
+    pub fn id(self: *const Op) EventId {
+        // Field access, not a `|o|` capture: the payload is a 568-byte struct
+        // and a capture copies it.
+        return switch (self.*) {
+            .insert => self.insert.id,
+            .hide => self.hide.id,
+            .show => self.show.id,
         };
     }
 
-    pub fn rank(self: Op) u32 {
-        return switch (self) {
-            .insert => |o| o.rank,
-            .hide => |o| o.rank,
-            .show => |o| o.rank,
+    pub fn rank(self: *const Op) u32 {
+        return switch (self.*) {
+            .insert => self.insert.rank,
+            .hide => self.hide.rank,
+            .show => self.show.rank,
         };
     }
 
@@ -508,7 +510,7 @@ pub const Doc = struct {
         };
         @memcpy(op.deps[0..deps.len], deps);
         op.deps_len = @intCast(deps.len);
-        try self.apply(.{ .insert = op });
+        _ = try self.apply(&.{.{ .insert = op }});
         self.next_seq += @intCast(text.len);
         return op;
     }
@@ -556,17 +558,35 @@ pub const Doc = struct {
             .hide => .{ .hide = op },
             .show => .{ .show = op },
         };
-        try self.apply(tagged);
+        _ = try self.applyOne(&tagged);
         self.next_seq += 1;
         return op;
     }
 
     // ── apply ──────────────────────────────────────────────────────────────
 
-    pub fn apply(self: *Doc, op: Op) !void {
+    /// Apply a batch of ops in the given order. The caller owns ordering (the
+    /// serialized `(rank, replica, seq)` order); this core never sorts. Returns
+    /// how many events the batch applied — at-least-once delivery means an
+    /// already-applied op in the batch is skipped, not counted — and on any
+    /// error the document is restored exactly, so a payload is all-or-nothing.
+    pub fn apply(self: *Doc, ops: []const Op) !u32 {
+        var applied: u32 = 0;
+        for (ops, 0..) |_, i| {
+            const did = self.applyOne(&ops[i]) catch |err| {
+                const rolled = self.unapply(applied) catch 0;
+                std.debug.assert(rolled == applied);
+                return err;
+            };
+            if (did) applied += 1;
+        }
+        return applied;
+    }
+
+    fn applyOne(self: *Doc, op: *const Op) !bool {
         // At-least-once delivery: a re-delivered event is a no-op. A same-id op
         // with different bytes is a fork, detected by the sync layer's byte compare.
-        if (self.isApplied(op.id())) return;
+        if (self.isApplied(op.id())) return false;
         for (op.deps()) |dep| {
             if (!self.isApplied(dep)) return error.MissingDep;
         }
@@ -600,7 +620,7 @@ pub const Doc = struct {
         // Size the dense index for the whole op (a run occupies one seq per
         // char) before mutating, so recording cannot fail midway.
         const op_id = op.id();
-        const op_slab = switch (op) {
+        const op_slab = switch (op.*) {
             .insert => |o| blk: {
                 const last = @as(u64, op_id.seq) + o.text.len - 1;
                 if (last > std.math.maxInt(u32)) return error.OutOfRange;
@@ -608,7 +628,7 @@ pub const Doc = struct {
             },
             .hide, .show => try self.ensureSeq(op_id.replica, op_id.seq),
         };
-        switch (op) {
+        switch (op.*) {
             .insert => |o| {
                 const first_slot = self.len + 1;
                 try self.applyInsert(o, op_slab);
@@ -631,6 +651,7 @@ pub const Doc = struct {
             .seq = op_id.seq,
             .rank = op.rank(),
         });
+        return true;
     }
 
     fn applyInsert(self: *Doc, op: InsertOp, slab_ix: u32) !void {
@@ -963,13 +984,13 @@ test "concurrent inserts at the same anchor converge" {
     defer a.deinit();
     var b = try Doc.init(std.testing.allocator, 3, 64);
     defer b.deinit();
-    try a.apply(.{ .insert = base_op });
-    try b.apply(.{ .insert = base_op });
+    _ = try a.apply(&.{.{ .insert = base_op }});
+    _ = try b.apply(&.{.{ .insert = base_op }});
 
     const oa = try a.localInsert(1, &[_]u16{'X'});
     const ob = try b.localInsert(1, &[_]u16{'Y'});
-    try a.apply(.{ .insert = ob });
-    try b.apply(.{ .insert = oa });
+    _ = try a.apply(&.{.{ .insert = ob }});
+    _ = try b.apply(&.{.{ .insert = oa }});
 
     try expectRender(&a, "aYX");
     try expectRender(&b, "aYX");
@@ -987,15 +1008,15 @@ test "concurrent show/hide converge by key" {
     defer a.deinit();
     var bb = try Doc.init(std.testing.allocator, 3, 64);
     defer bb.deinit();
-    try a.apply(.{ .insert = ins });
-    try a.apply(.{ .hide = hide });
-    try bb.apply(.{ .insert = ins });
-    try bb.apply(.{ .hide = hide });
+    _ = try a.apply(&.{.{ .insert = ins }});
+    _ = try a.apply(&.{.{ .hide = hide }});
+    _ = try bb.apply(&.{.{ .insert = ins }});
+    _ = try bb.apply(&.{.{ .hide = hide }});
 
     const show = try a.localShow(&[_]Target{.{ .id = b, .len = 1 }});
     const hide2 = try bb.localHideTargets(&[_]Target{.{ .id = b, .len = 1 }});
-    try a.apply(.{ .hide = hide2 });
-    try bb.apply(.{ .show = show });
+    _ = try a.apply(&.{.{ .hide = hide2 }});
+    _ = try bb.apply(&.{.{ .show = show }});
 
     try expectRender(&a, "ac");
     try expectRender(&bb, "ac");
@@ -1032,7 +1053,7 @@ test "random concurrent histories converge" {
         while (r < 4) : (r += 1) {
             var doc = try Doc.init(std.testing.allocator, 10 + r, 64);
             defer doc.deinit();
-            try doc.apply(.{ .insert = base_op });
+            _ = try doc.apply(&.{.{ .insert = base_op }});
 
             var m: u32 = 0;
             while (m < 6) : (m += 1) {
@@ -1061,7 +1082,7 @@ test "random concurrent histories converge" {
         while (pass < 4) : (pass += 1) {
             var fresh = try Doc.init(std.testing.allocator, 99, 64);
             defer fresh.deinit();
-            try fresh.apply(.{ .insert = base_op });
+            _ = try fresh.apply(&.{.{ .insert = base_op }});
 
             const ordered = try aa.dupe(Op, ops.items);
             std.sort.pdq(Op, ordered, {}, struct {
@@ -1084,8 +1105,8 @@ test "random concurrent histories converge" {
             }
 
             for (ordered) |op| {
-                try fresh.apply(op);
-                try fresh.apply(op); // at-least-once: duplicate is a no-op
+                _ = try fresh.apply(&.{op});
+                _ = try fresh.apply(&.{op}); // at-least-once: duplicate is a no-op
             }
             const snap = try fresh.snapshotAlloc(aa);
             if (first_snap) |*first| {
@@ -1101,8 +1122,8 @@ test "apply is idempotent" {
     var doc = try Doc.init(std.testing.allocator, 1, 64);
     defer doc.deinit();
     const ins = try doc.localInsert(0, &[_]u16{ 'a', 'b' });
-    try doc.apply(.{ .insert = ins });
-    try doc.apply(.{ .insert = ins });
+    _ = try doc.apply(&.{.{ .insert = ins }});
+    _ = try doc.apply(&.{.{ .insert = ins }});
     try std.testing.expectEqual(@as(u32, 2), doc.totalLength());
     try expectRender(&doc, "ab");
 }
@@ -1150,9 +1171,9 @@ test "snapshot restore rejects reusing a replica id in the snapshot" {
 
     var doc2 = try Doc.init(std.testing.allocator, 2, 64);
     defer doc2.deinit();
-    try doc2.apply(.{ .insert = base });
+    _ = try doc2.apply(&.{.{ .insert = base }});
     const op2 = try doc2.localInsert(1, &[_]u16{'b'});
-    try doc1.apply(.{ .insert = op2 });
+    _ = try doc1.apply(&.{.{ .insert = op2 }});
 
     var snap = try doc1.snapshotAlloc(std.testing.allocator);
     defer snap.deinit();
@@ -1185,8 +1206,8 @@ test "serialized tiebreak is (rank, replica, seq)" {
     show_op.deps[0] = ins.id;
     show_op.deps_len = 1;
 
-    try doc.apply(.{ .hide = hide_op });
-    try doc.apply(.{ .show = show_op });
+    _ = try doc.apply(&.{.{ .hide = hide_op }});
+    _ = try doc.apply(&.{.{ .show = show_op }});
     try expectRender(&doc, "abc");
 }
 
@@ -1217,7 +1238,7 @@ test "unapply restores the frontier and allows re-apply" {
     const a = try doc.localInsert(0, &[_]u16{'a'});
     try std.testing.expectEqual(@as(u32, 1), try doc.unapply(1));
     try std.testing.expectEqual(@as(u32, 0), doc.visibleLength());
-    try doc.apply(.{ .insert = a });
+    _ = try doc.apply(&.{.{ .insert = a }});
     try expectRender(&doc, "a");
 }
 
@@ -1249,21 +1270,21 @@ test "unapply keeps the frontier minimal across concurrent heads" {
 
     var x_doc = try Doc.init(std.testing.allocator, 10, 64);
     defer x_doc.deinit();
-    try x_doc.apply(.{ .insert = base });
+    _ = try x_doc.apply(&.{.{ .insert = base }});
     const x = try x_doc.localInsert(1, &[_]u16{'x'});
 
     var y_doc = try Doc.init(std.testing.allocator, 20, 64);
     defer y_doc.deinit();
-    try y_doc.apply(.{ .insert = base });
+    _ = try y_doc.apply(&.{.{ .insert = base }});
     const y = try y_doc.localInsert(1, &[_]u16{'y'});
     const y2 = try y_doc.localInsert(2, &[_]u16{'z'});
 
     var hub = try Doc.init(std.testing.allocator, 99, 64);
     defer hub.deinit();
-    try hub.apply(.{ .insert = base });
-    try hub.apply(.{ .insert = x });
-    try hub.apply(.{ .insert = y });
-    try hub.apply(.{ .insert = y2 });
+    _ = try hub.apply(&.{.{ .insert = base }});
+    _ = try hub.apply(&.{.{ .insert = x }});
+    _ = try hub.apply(&.{.{ .insert = y }});
+    _ = try hub.apply(&.{.{ .insert = y2 }});
 
     try expectFrontier(&hub, &[_]EventId{ x.id, y2.id });
     try std.testing.expectEqual(@as(u32, 1), try hub.unapply(1));
@@ -1303,7 +1324,7 @@ test "apply failures do not mutate the document" {
     };
     missing_dep.deps[0] = .{ .replica = 99, .seq = 1 };
     missing_dep.deps_len = 1;
-    try std.testing.expectError(error.MissingDep, doc.apply(.{ .insert = missing_dep }));
+    try std.testing.expectError(error.MissingDep, doc.apply(&.{.{ .insert = missing_dep }}));
     try std.testing.expectEqual(before, doc.totalLength());
 
     var missing_anchor = InsertOp{
@@ -1314,7 +1335,7 @@ test "apply failures do not mutate the document" {
     };
     missing_anchor.deps[0] = base.id;
     missing_anchor.deps_len = 1;
-    try std.testing.expectError(error.MissingAnchor, doc.apply(.{ .insert = missing_anchor }));
+    try std.testing.expectError(error.MissingAnchor, doc.apply(&.{.{ .insert = missing_anchor }}));
     try std.testing.expectEqual(before, doc.totalLength());
 
     var missing_target = VisOp{
@@ -1324,7 +1345,7 @@ test "apply failures do not mutate the document" {
     };
     missing_target.deps[0] = base.id;
     missing_target.deps_len = 1;
-    try std.testing.expectError(error.MissingTarget, doc.apply(.{ .hide = missing_target }));
+    try std.testing.expectError(error.MissingTarget, doc.apply(&.{.{ .hide = missing_target }}));
     try std.testing.expectEqual(before, doc.totalLength());
 
     try std.testing.expectError(error.EmptyInsert, doc.localInsert(0, &[_]u16{}));
@@ -1355,19 +1376,19 @@ test "frontier deps are emitted in key order" {
 
     var x_doc = try Doc.init(std.testing.allocator, 10, 64);
     defer x_doc.deinit();
-    try x_doc.apply(.{ .insert = base });
+    _ = try x_doc.apply(&.{.{ .insert = base }});
     const x = try x_doc.localInsert(1, &[_]u16{'x'});
 
     var y_doc = try Doc.init(std.testing.allocator, 2, 64);
     defer y_doc.deinit();
-    try y_doc.apply(.{ .insert = base });
+    _ = try y_doc.apply(&.{.{ .insert = base }});
     const y = try y_doc.localInsert(1, &[_]u16{'y'});
 
     var hub = try Doc.init(std.testing.allocator, 99, 64);
     defer hub.deinit();
-    try hub.apply(.{ .insert = base });
-    try hub.apply(.{ .insert = x });
-    try hub.apply(.{ .insert = y });
+    _ = try hub.apply(&.{.{ .insert = base }});
+    _ = try hub.apply(&.{.{ .insert = x }});
+    _ = try hub.apply(&.{.{ .insert = y }});
 
     const op = try hub.localInsert(0, &[_]u16{'z'});
     try std.testing.expectEqual(@as(u8, 2), op.deps_len);
@@ -1388,7 +1409,7 @@ test "a partially missing hide does not make half its targets invisible" {
     op.deps[0] = .{ .replica = 1, .seq = 1 };
     op.deps_len = 1;
 
-    try std.testing.expectError(error.MissingTarget, doc.apply(.{ .hide = op }));
+    try std.testing.expectError(error.MissingTarget, doc.apply(&.{.{ .hide = op }}));
     // The first target exists and was already validated, but nothing may flip.
     try expectRender(&doc, "abcd");
     try std.testing.expectEqual(@as(u32, 4), doc.visibleLength());
@@ -1397,7 +1418,7 @@ test "a partially missing hide does not make half its targets invisible" {
         .{ .id = .{ .replica = 1, .seq = 1 }, .len = 2 },
     } };
     fixed.deps_len = 0;
-    try doc.apply(.{ .hide = fixed });
+    _ = try doc.apply(&.{.{ .hide = fixed }});
     try expectRender(&doc, "cd");
 }
 
@@ -1455,12 +1476,12 @@ test "a local op after a merge outranks everything it saw" {
 
     var b = try Doc.init(std.testing.allocator, 2, 64);
     defer b.deinit();
-    try b.apply(.{ .insert = first });
+    _ = try b.apply(&.{.{ .insert = first }});
     const second = try b.localInsert(1, &[_]u16{'b'});
     // b saw rank 1, so its own op is rank 2, not rank 1 with a tiebreak.
     try std.testing.expectEqual(@as(u32, 2), second.rank);
 
-    try a.apply(.{ .insert = second });
+    _ = try a.apply(&.{.{ .insert = second }});
     const third = try a.localInsert(0, &[_]u16{'c'});
     try std.testing.expectEqual(@as(u32, 3), third.rank);
 }
@@ -1474,21 +1495,21 @@ test "more than MAX_DEPS concurrent heads fails loudly" {
 
     var hub = try Doc.init(std.testing.allocator, 2, 256);
     defer hub.deinit();
-    try hub.apply(.{ .insert = root });
+    _ = try hub.apply(&.{.{ .insert = root }});
 
     var r: u16 = 10;
     while (r < 10 + MAX_DEPS + 1) : (r += 1) {
         var branch = try Doc.init(std.testing.allocator, r, 64);
         defer branch.deinit();
-        try branch.apply(.{ .insert = root });
+        _ = try branch.apply(&.{.{ .insert = root }});
         const op = try branch.localInsert(1, &[_]u16{'x'});
         if (r == 10 + MAX_DEPS) {
             // The frontier is full: the 65th head cannot be recorded, so the op
             // is refused outright rather than applied with truncated causality.
-            try std.testing.expectError(error.TooManyDeps, hub.apply(.{ .insert = op }));
+            try std.testing.expectError(error.TooManyDeps, hub.apply(&.{.{ .insert = op }}));
             try std.testing.expectEqual(@as(usize, MAX_DEPS), hub.totalLength() - 1);
         } else {
-            try hub.apply(.{ .insert = op });
+            _ = try hub.apply(&.{.{ .insert = op }});
         }
     }
     // Minting from a full frontier is fine: the op depends on all 64 heads and
@@ -1513,7 +1534,7 @@ test "a seq far ahead of the applied events is rejected, not allocated" {
     };
     op.deps[0] = .{ .replica = 1, .seq = 1 };
     op.deps_len = 1;
-    try std.testing.expectError(error.SeqOutOfRange, doc.apply(.{ .insert = op }));
+    try std.testing.expectError(error.SeqOutOfRange, doc.apply(&.{.{ .insert = op }}));
     try expectRender(&doc, "a");
     try std.testing.expectEqual(@as(u32, 0), doc.slotOf(9, 1 << 24));
 }
@@ -1542,7 +1563,7 @@ test "a failed apply leaves no garbage in the dense index" {
             };
             op.deps[0] = base.id;
             op.deps_len = 1;
-            try doc.apply(.{ .insert = op });
+            _ = try doc.apply(&.{.{ .insert = op }});
         }
         const filled = doc.totalLength();
 
@@ -1556,10 +1577,10 @@ test "a failed apply leaves no garbage in the dense index" {
         op.deps[0] = base.id;
         op.deps_len = 1;
 
-        doc.apply(.{ .insert = op }) catch {
+        _ = doc.apply(&.{.{ .insert = op }}) catch {
             // Retry with allocations working again: it must apply exactly once.
             fa.fail_index = std.math.maxInt(usize);
-            try doc.apply(.{ .insert = op });
+            _ = try doc.apply(&.{.{ .insert = op }});
             try std.testing.expectEqual(filled + 1, doc.totalLength());
             try std.testing.expectEqual(filled + 1, doc.slotOf(99, 1));
             try std.testing.expect(doc.isApplied(op.id));
@@ -1572,7 +1593,7 @@ test "a failed apply leaves no garbage in the dense index" {
             };
             op2.deps[0] = op.id;
             op2.deps_len = 1;
-            try doc.apply(.{ .insert = op2 });
+            _ = try doc.apply(&.{.{ .insert = op2 }});
             try std.testing.expectEqual(filled + 2, doc.totalLength());
             try std.testing.expectEqual(filled + 2, doc.slotOf(99, 2));
         };
@@ -1597,7 +1618,7 @@ test "duplicate deps apply once and leave one frontier head" {
     op.deps[1] = base.id;
     op.deps[2] = base.id;
     op.deps_len = 3;
-    try doc.apply(.{ .insert = op });
+    _ = try doc.apply(&.{.{ .insert = op }});
 
     try std.testing.expectEqual(@as(u8, 1), doc.frontier_len);
     try expectRender(&doc, "ax");
@@ -1630,4 +1651,66 @@ test "a snapshot whose version carries a far-ahead vis seq restores" {
     defer restored.deinit();
     try expectRender(&restored, "abc");
     try std.testing.expect(restored.frontierContains((EventId{ .replica = 9, .seq = 200_000 }).key()));
+}
+
+test "a batch applies all-or-nothing" {
+    // One wire payload is one unit: if its third op is missing a dep, the first
+    // two must not stay applied — a half-applied structural edit is the invalid
+    // HTML case, since the DOM is rendered from the fold.
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const base = try doc.localInsert(0, &[_]u16{'a'});
+
+    var first = InsertOp{
+        .id = .{ .replica = 9, .seq = 1 },
+        .rank = 2,
+        .anchor = base.id,
+        .text = &[_]u16{'x'},
+    };
+    first.deps[0] = base.id;
+    first.deps_len = 1;
+
+    var orphan = InsertOp{
+        .id = .{ .replica = 9, .seq = 2 },
+        .rank = 3,
+        .anchor = first.id,
+        .text = &[_]u16{'y'},
+    };
+    orphan.deps[0] = .{ .replica = 7, .seq = 99 };
+    orphan.deps_len = 1;
+
+    const before = doc.totalLength();
+    try std.testing.expectError(error.MissingDep, doc.apply(&.{
+        .{ .insert = first },
+        .{ .insert = orphan },
+    }));
+    try std.testing.expectEqual(before, doc.totalLength());
+    try std.testing.expect(!doc.isApplied(first.id));
+    try expectRender(&doc, "a");
+
+    // The same batch applies once the dep exists, and reports one event.
+    try std.testing.expectEqual(@as(u32, 1), try doc.apply(&.{.{ .insert = first }}));
+    try expectRender(&doc, "ax");
+}
+
+test "a batch counts only the events it applied" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const base = try doc.localInsert(0, &[_]u16{'a'});
+
+    var op = InsertOp{
+        .id = .{ .replica = 9, .seq = 1 },
+        .rank = 2,
+        .anchor = base.id,
+        .text = &[_]u16{'x'},
+    };
+    op.deps[0] = base.id;
+    op.deps_len = 1;
+
+    // At-least-once delivery: the duplicate in the same batch is skipped.
+    try std.testing.expectEqual(@as(u32, 1), try doc.apply(&.{
+        .{ .insert = op },
+        .{ .insert = op },
+    }));
+    try expectRender(&doc, "ax");
 }

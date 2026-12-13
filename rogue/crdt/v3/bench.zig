@@ -158,7 +158,9 @@ test "bench: v3 apply 1M from 8 replicas (merge path)" {
     var timer = try std.time.Timer.start();
     i = 0;
     while (i < per) : (i += 1) {
-        for (&root_ops) |*ops| try hub.apply(ops.items[i]);
+        // A slice of already-decoded ops is how the wire path calls apply; a
+        // one-element literal would copy the 568-byte Op per iteration.
+        for (&root_ops) |*ops| _ = try hub.apply(ops.items[i .. i + 1]);
     }
     const ns = timer.read();
     std.debug.print("v3 apply 8x{d} from 8 replicas: {d}ms ({d} ns/op), frontier={d}, deps/op={d}\n", .{
