@@ -96,6 +96,9 @@ export function nodeSpan(rope, node) {
  *   random u16). Override it to keep a stable identity across reloads — per-author
  *   undo, presence, and cursor attribution key off it — or to coordinate ids
  *   server-side so concurrent replicas never collide (the u16 space is ~65k).
+ * @property {typeof import('./v2/engine.js').createV2Engine} [createEngine] The
+ *   engine factory. Defaults to v2; pass v3's to run a v3 document. One document
+ *   is one format — never mix engines within a doc.
  * @property {(payload: Uint8Array) => void} [onCommit]
  * @property {number} [maxOpBytes = 8388608] Hard cap on a single committed op
  *   batch (one edit = one wire frame). An edit whose inserts exceed this is
@@ -259,11 +262,16 @@ export async function createRogueNode({
   unwrapNode = defaultUnwrapNode,
   opaqueNode = defaultOpaqueNode,
   validateHtml = validHtml,
+  createEngine = createV2Engine,
 }) {
-  // The engine is injected: v2 today, v3 behind the same surface once the
-  // ported fuzz and the e2e trio are green against it.
-  const engine = await createV2Engine(wasmBase64, onError);
-  engine.init(replicaId, 1 << 16);
+  // The engine is injected: v2 by default, v3 behind the same surface once the
+  // ported fuzz and the e2e trio are green against it. One doc is one format.
+  const engine = await createEngine({
+    wasmBase64,
+    onError,
+    replica: replicaId,
+    capacity: 1 << 16,
+  });
   const crdt = engine;
 
   // The rope always exists (empty document ⇒ empty rope, never null), so no call

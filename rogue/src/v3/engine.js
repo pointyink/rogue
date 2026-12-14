@@ -101,10 +101,19 @@ export function packId(replica, seq) {
  */
 
 /**
- * @param {{ replica: number, capacity?: number, wasm?: string }} options
+ * Same options object as `createV2Engine` so `createRogueNode({ createEngine })`
+ * can be handed either engine. Returns an initialized engine.
+ *
+ * @param {{ replica: number, capacity?: number, wasmBase64?: string, onError?: (err: { type: number, name: string }) => void }} options
  * @returns {Promise<Engine>}
  */
-export async function createEngine({ replica, capacity = 1 << 12, wasm = wasmBase64 }) {
+export async function createEngine({
+  replica,
+  capacity = 1 << 12,
+  wasmBase64: wasm = wasmBase64,
+  onError,
+}) {
+  void onError
   const bytes = Uint8Array.from(atob(wasm), (c) => c.charCodeAt(0))
   const { instance } = await WebAssembly.instantiate(bytes, {})
   const exp = /** @type {any} */ (instance.exports)

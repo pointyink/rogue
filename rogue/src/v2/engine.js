@@ -12,10 +12,12 @@
 import { CrdtErrorKind, parseCrdtError } from '../crdt_error.js'
 
 /**
- * @param {string} wasmBase64
- * @param {(err: { type: number, name: string }) => void} [onError]
+ * Create and initialize a v2 engine. Same options object as the v3 engine, so
+ * `createRogueNode({ createEngine })` can be handed either.
+ *
+ * @param {{ wasmBase64: string, onError?: (err: { type: number, name: string }) => void, replica: number, capacity?: number }} options
  */
-export async function createV2Engine(wasmBase64, onError) {
+export async function createV2Engine({ wasmBase64, onError, replica, capacity = 1 << 16 }) {
   const wasmBytes = Uint8Array.from(atob(wasmBase64), (c) => c.charCodeAt(0))
 
   // mem is assigned after instantiation; jsLog is called only at runtime so the
@@ -254,14 +256,14 @@ export async function createV2Engine(wasmBase64, onError) {
     },
   }
 
+  // Initialized here, not by the caller: the factory owns the whole lifetime so
+  // `createRogueNode` does not need to know an engine has a separate init step.
+  if (!rogue_init(replica, capacity)) {
+    throw new Error('rogue_init failed — out of memory allocating the CRDT')
+  }
+
   return {
     // ── engine-level surface (the part v3 has to match) ─────────────────────
-    /** @param {number} replicaId @param {number} capacity */
-    init(replicaId, capacity) {
-      if (!rogue_init(replicaId, capacity)) {
-        throw new Error('rogue_init failed — out of memory allocating the CRDT')
-      }
-    },
     deinit() {
       rogue_deinit()
     },
