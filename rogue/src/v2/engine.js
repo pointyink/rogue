@@ -120,6 +120,12 @@ export async function createV2Engine({ wasmBase64, onError, replica, capacity = 
     )
   }
 
+  /** The document head as a content-address JSON string. */
+  function head() {
+    rogue_head()
+    return readUtf8()
+  }
+
   /** @returns {{ type: number, name: string } | null} */
   function readCrdtError() {
     return parseCrdtError(readUtf8())
@@ -284,15 +290,12 @@ export async function createV2Engine({ wasmBase64, onError, replica, capacity = 
     },
 
     /** The document head as a content-address JSON string. */
-    head() {
-      rogue_head()
-      return readUtf8()
-    },
+    head,
 
     /** Invert the op at `ca`. @param {string | null} ca */
-    /** @param {string | null} ca */
     undo(ca) {
-      const frontier = ca ?? this.head()
+      // Closure, not `this`: a detached call must not lose the head lookup.
+      const frontier = ca ?? head()
       if (!rogue_undo(writeUtf8(frontier))) return null
       return { payload: readBytes(), nextCa: readCa() }
     },
@@ -320,8 +323,8 @@ export async function createV2Engine({ wasmBase64, onError, replica, capacity = 
     insert(pos, byteOffset, byteLen) {
       return !!rogue_insert(pos, byteOffset, byteLen)
     },
-    /** @returns {Uint8Array | -1 | null} the committed payload, -1 on merge
-     *  failure, null when nothing was committed. */
+    /** @returns {Uint8Array | -1 | 0} the committed payload, -1 on merge
+     *  failure, 0 when nothing was committed (falsy, as the shell expects). */
     commitBatch() {
       const committed = rogue_commit_batch()
       if (committed === -1 || !committed) return committed
