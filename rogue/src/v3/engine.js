@@ -338,13 +338,69 @@ export async function createEngine({
       exp.v3_deinit()
     },
 
-    // Undo/redo as a cursor over the event graph is the next slice; null means
-    // "nothing to undo" rather than silently doing something wrong.
-    undo() {
-      return null
+    /**
+     * Undo the newest op of this replica below `cursor` (null = from the top)
+     * as a fresh compensating op. Returns its payload and the next cursor, or
+     * null when there is nothing to undo.
+     * @param {string | null} cursor
+     * @returns {{ payload: Uint8Array, nextCa: string | null } | null}
+     */
+    undo(cursor) {
+      let c = 0n
+      if (cursor != null) {
+        const p = parseId(cursor)
+        if (!p) {
+          lastError = errorOf(-1)
+          return null
+        }
+        c = packId(p)
+      }
+      const rc = exp.v3_undo(c)
+      if (rc === 0) {
+        lastError = null
+        return null
+      }
+      if (rc < 0) {
+        lastError = errorOf(rc)
+        if (lastError) onError?.(lastError)
+        return null
+      }
+      const payload = readOut()
+      const next = unpackId(exp.v3_cursor())
+      lastError = null
+      return { payload, nextCa: next ? formatId(next) : null }
     },
-    redo() {
-      return null
+
+    /**
+     * Redo the op named by `cursor` as a fresh op. Returns its payload and the
+     * next cursor, or null when there is nothing to redo.
+     * @param {string | null} cursor
+     * @returns {{ payload: Uint8Array, nextCa: string | null } | null}
+     */
+    redo(cursor) {
+      if (cursor == null) {
+        lastError = null
+        return null
+      }
+      const p = parseId(cursor)
+      if (!p) {
+        lastError = errorOf(-1)
+        return null
+      }
+      const rc = exp.v3_redo(packId(p))
+      if (rc === 0) {
+        lastError = null
+        return null
+      }
+      if (rc < 0) {
+        lastError = errorOf(rc)
+        if (lastError) onError?.(lastError)
+        return null
+      }
+      const payload = readOut()
+      const next = unpackId(exp.v3_cursor())
+      lastError = null
+      return { payload, nextCa: next ? formatId(next) : null }
     },
   }
 }

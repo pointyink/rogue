@@ -55,6 +55,8 @@ var out_buf: [out_cap]u8 align(8) = undefined;
 var doc: ?*Doc = null;
 var out_len: u32 = 0;
 
+var last_cursor: u64 = 0;
+
 /// The open local-edit batch (`Doc.Batch`), applied as one MultiOp by
 /// `v3_commit_batch` — the same call remote payloads use. Text and target
 /// buffers are arena-allocated because `in_buf` is reused between calls in the
@@ -179,6 +181,7 @@ export fn v3_init(replica: u16, cap: u32) i32 {
         if (doc) |d| d.abortBatch(&batch);
     }
     batch_on = false;
+    last_cursor = 0;
     _ = batch_arena.reset(.retain_capacity);
     if (replica == 0) return E_INVALID;
     if (doc) |d| {
@@ -204,6 +207,7 @@ export fn v3_deinit() void {
         if (doc) |d| d.abortBatch(&batch);
     }
     batch_on = false;
+    last_cursor = 0;
     _ = batch_arena.reset(.retain_capacity);
     if (doc) |d| {
         d.deinit();
@@ -370,6 +374,56 @@ export fn v3_unapply(n: u32) i32 {
     if (n > d.appliedCount()) return E_BAD_UNWIND;
     const removed = d.unapply(n) catch |e| return status(e);
     return @intCast(removed);
+}
+
+/// Cursor from the last v3_undo / v3_redo (packed id; 0 = none).
+export fn v3_cursor() u64 {
+    return last_cursor;
+}
+
+fn emitStep(step: *Doc.Step) i32 {
+    const rc = emit(step.op);
+    if (rc < 0) return rc;
+    last_cursor = if (step.cursor) |c| packId(c) else 0;
+    return rc;
+}
+
+/// Undo the newest op of this replica below `cursor` (0 = from the top), as a
+/// fresh compensating op. Writes its frame to `out_buf`; returns the frame
+/// length, 0 when there is nothing to undo, or a negative status (an unknown
+/// cursor is E_UNKNOWN_ID).
+export fn v3_undo(cursor: u64) i32 {
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    var cur: ?EventId = null;
+    if (cursor != 0) cur = unpackId(cursor) orelse return E_INVALID;
+    var step = (d.undoOp(cur) catch |e| return status(e)) orelse {
+        last_cursor = 0;
+        out_len = 0;
+        return 0;
+    };
+    defer d.freeStep(&step);
+    return emitStep(&step);
+}
+
+/// Redo the op named by `cursor` as a fresh op. 0 when cursor is 0 or there is
+/// nothing to redo.
+export fn v3_redo(cursor: u64) i32 {
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    if (cursor == 0) {
+        last_cursor = 0;
+        out_len = 0;
+        return 0;
+    }
+    const cur = unpackId(cursor) orelse return E_INVALID;
+    var step = (d.redoOp(cur) catch |e| return status(e)) orelse {
+        last_cursor = 0;
+        out_len = 0;
+        return 0;
+    };
+    defer d.freeStep(&step);
+    return emitStep(&step);
 }
 
 // ── local edits ────────────────────────────────────────────────────────────
@@ -745,4 +799,33 @@ test "abi: a batch defers apply, commits as one payload, aborts free" {
     try testing.expectEqual(@as(i32, 14), v3_render());
     @memcpy(in_buf[0..payload.len], payload);
     try testing.expectEqual(@as(i32, 0), v3_apply(@intCast(payload.len)));
+}
+
+test "abi: undo and redo emit compensating frames; bottom and unknown cursor" {
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+    writeText(&[_]u16{ 'a', 'b', 'c' });
+    try testing.expect(v3_insert(0, 0, 6) > 0);
+    try testing.expectEqual(@as(i32, 6), v3_render());
+
+    // Undo from the top: a fresh hide frame, and the doc hides the run.
+    const undo_len = v3_undo(0);
+    try testing.expect(undo_len > 0);
+    const undo_cursor = v3_cursor();
+    try testing.expect(undo_cursor != 0);
+    try testing.expectEqual(@as(i32, 0), v3_render());
+
+    // Nothing below the undone op: cursor names the undone op itself.
+    try testing.expectEqual(@as(i32, 0), v3_undo(undo_cursor));
+
+    // Redo that op: a fresh show frame, and the text comes back.
+    const redo_len = v3_redo(undo_cursor);
+    try testing.expect(redo_len > 0);
+    try testing.expectEqual(@as(i32, 6), v3_render());
+
+    // Unknown cursor is an error, not "nothing to undo".
+    try testing.expectEqual(E_UNKNOWN_ID, v3_undo(packId(.{ .replica = 9, .seq = 9 })));
+    try testing.expectEqual(E_UNKNOWN_ID, v3_redo(packId(.{ .replica = 9, .seq = 9 })));
+    // Redo with no cursor is nothing to redo.
+    try testing.expectEqual(@as(i32, 0), v3_redo(0));
 }

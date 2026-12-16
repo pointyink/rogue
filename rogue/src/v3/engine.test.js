@@ -173,6 +173,39 @@ describe('v3 engine (shell surface)', () => {
     }
   })
 
+  test('undo and redo emit compensating ops that peers apply as edits', async () => {
+    const a = await replicaOf(1)
+    const b = await replicaOf(2)
+    try {
+      const f1 = /** @type {Uint8Array} */ (insert(a, 0, 'abc'))
+      expect(b.merge(f1)).toBe(1)
+
+      const u = a.undo(null)
+      expect(u).not.toBeNull()
+      expect(a.render()).toBe('')
+      expect(u?.nextCa).toBe('1:1')
+      // The compensating op is an ordinary payload for a peer.
+      expect(b.merge(/** @type {Uint8Array} */ (u?.payload))).toBe(1)
+      expect(b.render()).toBe('')
+
+      // Nothing below the undone op.
+      expect(a.undo(u?.nextCa ?? null)).toBeNull()
+
+      const r = a.redo(u?.nextCa ?? null)
+      expect(r).not.toBeNull()
+      expect(a.render()).toBe('abc')
+      expect(b.merge(/** @type {Uint8Array} */ (r?.payload))).toBe(1)
+      expect(b.render()).toBe('abc')
+
+      // Unknown cursor is an error, not "nothing to undo".
+      expect(a.undo('9:9')).toBeNull()
+      expect(a.readCrdtError()?.name).toBe('unknown_id')
+    } finally {
+      a.deinit()
+      b.deinit()
+    }
+  })
+
   test('a missing-target hide fails as a batch and leaves the doc alone', async () => {
     const a = await replicaOf(1)
     try {

@@ -125,6 +125,8 @@ pub const InsertRec = struct {
 pub const VisRec = struct {
     id: EventId,
     undo: []VisUndo,
+    /// The visibility this op set: 0 = hide, 1 = show. Needed to invert it.
+    visible: u8 = 0,
     /// Number of removed frontier heads at the tail of `Doc.removed_pool`.
     removed_len: u8 = 0,
 };
@@ -920,6 +922,7 @@ pub const Doc = struct {
         self.applied_log.appendAssumeCapacity(.{ .vis = .{
             .id = op.id,
             .undo = undo,
+            .visible = visible,
             .removed_len = @intCast(removed.len),
         } });
     }
@@ -992,6 +995,183 @@ pub const Doc = struct {
             const rank = self.appliedRank(dep) orelse continue;
             try self.frontierPut(.{ .replica = dep.replica, .seq = dep.seq, .rank = rank });
         }
+    }
+
+    // ── undo / redo cursor ───────────────────────────────────────────────────
+
+    pub const Step = struct {
+        op: Op,
+        /// Next cursor: undo = the undone op's id; redo = the next self-op after
+        /// the redone one (null at the end of the log).
+        cursor: ?EventId = null,
+        /// Owned target buffer backing `op` when it is a vis op.
+        targets: ?[]Target = null,
+    };
+
+    pub fn freeStep(self: *Doc, step: *Step) void {
+        if (step.targets) |t| self.allocator.free(t);
+        step.targets = null;
+    }
+
+    fn recordId(rec: Applied) EventId {
+        return switch (rec) {
+            .insert => |r| r.id,
+            .vis => |r| r.id,
+        };
+    }
+
+    /// Is `a` strictly after `b` in `(rank, replica, seq)` order?
+    fn orderAfter(self: *Doc, a: EventId, b: EventId) bool {
+        const ra = self.appliedRank(a) orelse 0;
+        const rb = self.appliedRank(b) orelse 0;
+        return ids.compare(ra, a.seq, a.replica, rb, b.seq, b.replica) == .gt;
+    }
+
+    /// Recover an op's target runs from its undo slots (slot order is not
+    /// target order, so sort by (replica, seq) and coalesce).
+    fn targetsFromSlots(self: *Doc, undo: []const VisUndo, buf: []Target) []Target {
+        var n: usize = 0;
+        for (undo) |u| {
+            buf[n] = .{ .id = self.idOf(u.slot), .len = 1 };
+            n += 1;
+        }
+        std.sort.pdq(Target, buf[0..n], {}, struct {
+            fn lt(_: void, a: Target, b: Target) bool {
+                if (a.id.replica != b.id.replica) return a.id.replica < b.id.replica;
+                return a.id.seq < b.id.seq;
+            }
+        }.lt);
+        var m: usize = 0;
+        for (buf[0..n]) |t| {
+            if (m > 0 and buf[m - 1].id.replica == t.id.replica and
+                buf[m - 1].id.seq + buf[m - 1].len == t.id.seq)
+            {
+                buf[m - 1].len += 1;
+            } else {
+                buf[m] = t;
+                m += 1;
+            }
+        }
+        return buf[0..m];
+    }
+
+    /// Apply a compensating hide/show as a fresh local op (applied as an edit,
+    /// so it can be broadcast). Returns the applied op.
+    fn emitVisCompensation(self: *Doc, visible: u8, targets: []const Target) !Op {
+        var batch: Batch = undefined;
+        self.beginBatch(&batch);
+        defer self.abortBatch(&batch);
+        var op = VisOp{
+            .id = .{ .replica = self.replica, .seq = batch.next_seq },
+            .rank = batch.max_rank + 1,
+            .targets = targets,
+        };
+        @memcpy(op.deps[0..batch.frontier_len], batch.frontier[0..batch.frontier_len]);
+        op.deps_len = batch.frontier_len;
+        const tagged: Op = if (visible == 0) .{ .hide = op } else .{ .show = op };
+        try self.batchAdd(&batch, tagged);
+        batchAdvance(&batch, op.id, op.rank, 1);
+        _ = try self.applyOne(&batch.first);
+        self.next_seq = batch.next_seq;
+        return batch.first;
+    }
+
+    /// Undo the greatest applied op authored by this replica below `cursor` (the
+    /// top of the log when `cursor` is null), as a new compensating op. Returns
+    /// null when there is nothing below the cursor; an unknown cursor errors.
+    pub fn undoOp(self: *Doc, cursor: ?EventId) !?Step {
+        if (cursor) |c| {
+            if (self.appliedRank(c) == null) return error.UnknownId;
+        }
+        var best: ?usize = null;
+        for (self.applied_log.items, 0..) |rec, i| {
+            const id = recordId(rec);
+            if (id.replica != self.replica) continue;
+            if (cursor) |c| {
+                if (!self.orderAfter(c, id)) continue; // must be strictly below
+            }
+            if (best == null or self.orderAfter(id, recordId(self.applied_log.items[best.?]))) best = i;
+        }
+        const idx = best orelse return null;
+        const rec = self.applied_log.items[idx];
+        const undone = recordId(rec);
+
+        switch (rec) {
+            .insert => |r| {
+                const buf = try self.allocator.alloc(Target, 1);
+                errdefer self.allocator.free(buf);
+                buf[0] = .{ .id = r.id, .len = r.text_len };
+                return .{
+                    .op = try self.emitVisCompensation(0, buf),
+                    .cursor = undone,
+                    .targets = buf,
+                };
+            },
+            .vis => |r| {
+                if (r.undo.len == 0) return error.InvalidOp;
+                const buf = try self.allocator.alloc(Target, r.undo.len);
+                errdefer self.allocator.free(buf);
+                const targets = self.targetsFromSlots(r.undo, buf);
+                const inverse: u8 = if (r.visible == 0) 1 else 0;
+                return .{
+                    .op = try self.emitVisCompensation(inverse, targets),
+                    .cursor = undone,
+                    .targets = buf,
+                };
+            },
+        }
+    }
+
+    /// Re-apply `cursor`'s op forward as a fresh op. Returns null when cursor
+    /// is null; an unknown cursor errors. The next cursor is the next self-op
+    /// after `cursor` in order (null at the end).
+    pub fn redoOp(self: *Doc, cursor: ?EventId) !?Step {
+        const c = cursor orelse return null;
+        if (self.appliedRank(c) == null) return error.UnknownId;
+
+        var found: ?Applied = null;
+        for (self.applied_log.items) |rec| {
+            if (recordId(rec).eql(c)) {
+                found = rec;
+                break;
+            }
+        }
+        const rec = found orelse return error.UnknownId;
+
+        var step: Step = undefined;
+        switch (rec) {
+            .insert => |r| {
+                const buf = try self.allocator.alloc(Target, 1);
+                errdefer self.allocator.free(buf);
+                buf[0] = .{ .id = r.id, .len = r.text_len };
+                step = .{
+                    .op = try self.emitVisCompensation(1, buf),
+                    .cursor = null,
+                    .targets = buf,
+                };
+            },
+            .vis => |r| {
+                if (r.undo.len == 0) return error.InvalidOp;
+                const buf = try self.allocator.alloc(Target, r.undo.len);
+                errdefer self.allocator.free(buf);
+                const targets = self.targetsFromSlots(r.undo, buf);
+                step = .{
+                    .op = try self.emitVisCompensation(r.visible, targets),
+                    .cursor = null,
+                    .targets = buf,
+                };
+            },
+        }
+
+        var next: ?EventId = null;
+        for (self.applied_log.items) |r2| {
+            const id = recordId(r2);
+            if (id.replica != self.replica) continue;
+            if (!self.orderAfter(id, c)) continue;
+            if (next == null or self.orderAfter(next.?, id)) next = id;
+        }
+        step.cursor = next;
+        return step;
     }
 
     // ── reads ──────────────────────────────────────────────────────────────
@@ -2262,4 +2442,55 @@ test "snapshot restore takes max_rank from frontier heads too" {
     try std.testing.expectEqual(@as(u32, 50), restored.max_rank);
     const next = try restored.localInsert(3, &[_]u16{'d'});
     try std.testing.expectEqual(@as(u32, 51), next.rank);
+}
+
+test "undo walks back in rank order as edits; redo re-applies; author filter" {
+    var a = try Doc.init(std.testing.allocator, 1, 64);
+    defer a.deinit();
+    var b = try Doc.init(std.testing.allocator, 2, 64);
+    defer b.deinit();
+
+    const o1 = try a.localInsert(0, &[_]u16{ 'o', 'n', 'e' }); // r1 s1 rank1
+    _ = try b.apply(MultiOp.init(&.{.{ .insert = o1 }}));
+    const o2 = try a.localInsert(3, &[_]u16{ 't', 'w', 'o' }); // r1 s4 rank2
+    _ = try b.apply(MultiOp.init(&.{.{ .insert = o2 }}));
+    var bt: [4]Target = undefined;
+    const bop = try b.localInsert(6, &[_]u16{'!'}); // r2 s1 rank1 (concurrent-ish, after)
+    _ = bt[0..0];
+    _ = try a.apply(MultiOp.init(&.{.{ .insert = bop }}));
+    try expectRender(&a, "onetwo!");
+
+    // Nothing to undo at an empty cursor? Top of log first.
+    var s1 = (try a.undoOp(null)) orelse return error.NoUndo;
+    defer a.freeStep(&s1);
+    // a's own greatest op is o2 (r2's bop is skipped by author filter).
+    try std.testing.expectEqual(o2.id, s1.cursor.?);
+    try expectRender(&a, "one!");
+    try std.testing.expectEqual(std.meta.Tag(Op).hide, std.meta.activeTag(s1.op));
+
+    // Next undo goes to o1.
+    var s2 = (try a.undoOp(s1.cursor)) orelse return error.NoUndo2;
+    defer a.freeStep(&s2);
+    try std.testing.expectEqual(o1.id, s2.cursor.?);
+    try expectRender(&a, "!");
+
+    // Bottom: nothing left below o1.
+    try std.testing.expectEqual(@as(?Doc.Step, null), try a.undoOp(s2.cursor));
+
+    // Redo from o1 re-shows its run; next cursor is the next self-op (o2).
+    var r1 = (try a.redoOp(s2.cursor)) orelse return error.NoRedo;
+    defer a.freeStep(&r1);
+    try expectRender(&a, "one!");
+    try std.testing.expectEqual(o2.id, r1.cursor.?);
+
+    // Redo from o2 re-shows "two".
+    var r2 = (try a.redoOp(r1.cursor)) orelse return error.NoRedo2;
+    defer a.freeStep(&r2);
+    try expectRender(&a, "onetwo!");
+
+    // Unknown cursor is an error.
+    try std.testing.expectError(error.UnknownId, a.undoOp(.{ .replica = 9, .seq = 9 }));
+    try std.testing.expectError(error.UnknownId, a.redoOp(.{ .replica = 9, .seq = 9 }));
+    // Redo with no cursor is nothing to redo.
+    try std.testing.expectEqual(@as(?Doc.Step, null), try a.redoOp(null));
 }
