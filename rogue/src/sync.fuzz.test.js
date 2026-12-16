@@ -12,6 +12,7 @@
 
 import { describe, it, expect } from 'vitest'
 import { createRogueNode } from './sync.js'
+import { engineOption } from './v3/select.js'
 import { mulberry32, rint, pick, flush, applyEdit, normalize, assertConsistent } from './fuzz-helpers.js'
 
 // ---- N-replica network ----------------------------------------------------
@@ -32,6 +33,7 @@ async function setupReplicas(n, replicaIds) {
     editors.push(el)
     const node = await createRogueNode({
       element: el,
+      ...(await engineOption()),
       replicaId: replicaIds[i],
       onCommit: (payload) => {
         for (let tgt = 0; tgt < n; tgt++) if (tgt !== i) inboxes[tgt][i].push(payload)

@@ -77,17 +77,11 @@ function unpackId(packed) {
  * @param {{
  *   replica: number,
  *   capacity?: number,
- *   wasmBase64?: string,
  *   onError?: (err: { type: number, name: string }) => void,
  * }} options
  */
-export async function createEngine({
-  replica,
-  capacity = 1 << 16,
-  wasmBase64: wasm = wasmBase64,
-  onError,
-}) {
-  const bytes = Uint8Array.from(atob(wasm), (c) => c.charCodeAt(0))
+export async function createEngine({ replica, capacity = 1 << 16, onError }) {
+  const bytes = Uint8Array.from(atob(wasmBase64), (c) => c.charCodeAt(0))
   const { instance } = await WebAssembly.instantiate(bytes, {})
   const exp = /** @type {any} */ (instance.exports)
   if (!exp.memory) throw new Error('rogue_v3.wasm does not export memory')
@@ -152,6 +146,11 @@ export async function createEngine({
 
     /** No content-address history in v3 yet: callers fall back to a full render. */
     renderAt() {
+      return null
+    },
+
+    /** No content address: null tells the shell to undo from the top of the log. */
+    head() {
       return null
     },
 

@@ -1,7 +1,6 @@
 // @ts-check
 import { diff_match_patch } from "diff-match-patch";
 import DOMPurify from "dompurify";
-import wasmBase64 from "./rogue.wasm.js";
 import { CrdtErrorKind } from "./crdt_error.js";
 import { createV2Engine } from "./v2/engine.js";
 import {
@@ -267,7 +266,6 @@ export async function createRogueNode({
   // The engine is injected: v2 by default, v3 behind the same surface once the
   // ported fuzz and the e2e trio are green against it. One doc is one format.
   const engine = await createEngine({
-    wasmBase64,
     onError,
     replica: replicaId,
     capacity: 1 << 16,

@@ -10,14 +10,15 @@
 // / `out_buf`, nothing is allocated across, and every read copies.
 
 import { CrdtErrorKind, parseCrdtError } from '../crdt_error.js'
+import wasmBase64 from '../rogue.wasm.js'
 
 /**
  * Create and initialize a v2 engine. Same options object as the v3 engine, so
  * `createRogueNode({ createEngine })` can be handed either.
  *
- * @param {{ wasmBase64: string, onError?: (err: { type: number, name: string }) => void, replica: number, capacity?: number }} options
+ * @param {{ onError?: (err: { type: number, name: string }) => void, replica: number, capacity?: number }} options
  */
-export async function createV2Engine({ wasmBase64, onError, replica, capacity = 1 << 16 }) {
+export async function createV2Engine({ onError, replica, capacity = 1 << 16 }) {
   const wasmBytes = Uint8Array.from(atob(wasmBase64), (c) => c.charCodeAt(0))
 
   // mem is assigned after instantiation; jsLog is called only at runtime so the

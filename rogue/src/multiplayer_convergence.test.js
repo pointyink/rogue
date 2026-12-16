@@ -18,6 +18,7 @@
 
 import { describe, test, expect } from 'vitest'
 import { createRogueNode } from './sync.js'
+import { engineOption } from './v3/select.js'
 
 // ---- DOM helpers (same pattern as sync.test.js) ---------------------------
 
@@ -81,6 +82,7 @@ async function setupReplicas(n) {
     editors.push(el)
     const node = await createRogueNode({
       element: el,
+      ...(await engineOption()),
       onCommit: (payload) => {
         for (let tgt = 0; tgt < n; tgt++) {
           if (tgt !== i) inboxes[tgt][i].push(payload)

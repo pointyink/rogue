@@ -14,6 +14,7 @@
 
 import { describe, it, expect } from 'vitest'
 import { createRogueNode } from './sync.js'
+import { engineOption } from './v3/select.js'
 import { mulberry32, flush, applyEdit, normalize, assertConsistent } from './fuzz-helpers.js'
 
 // Full edit generator (structural: split/merge/wrap/nest/blocks/tables).
@@ -29,7 +30,7 @@ async function runUndoFuzz(seed) {
   el.setAttribute('contenteditable', 'true')
   document.body.appendChild(el)
 
-  const node = await createRogueNode({ element: el, replicaId: 1, onCommit() {} })
+  const node = await createRogueNode({ element: el, replicaId: 1, onCommit() {}, ...(await engineOption()) })
   const rogue = /** @type {any} */ (window).rogue // the node's debug API
 
   try {
