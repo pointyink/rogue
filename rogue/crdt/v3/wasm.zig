@@ -390,19 +390,21 @@ fn emit(op: Op) i32 {
 /// returns 1 (nothing is applied, nothing lands in `out_buf`); outside a batch
 /// it applies immediately, writes the encoded frame to `out_buf`, and returns
 /// the frame length.
-export fn v3_insert(at: u32, chars: u32) i32 {
+export fn v3_insert(at: u32, buf_off: u32, byte_len: u32) i32 {
     const d = doc orelse return E_STATE;
-    if (chars == 0 or @as(usize, chars) * 2 > in_cap) return E_INVALID;
+    if (byte_len == 0 or byte_len % 2 != 0 or buf_off % 2 != 0) return E_INVALID;
+    if (@as(u64, buf_off) + byte_len > in_cap) return E_INVALID;
+    // buf_off is validated even, and in_buf is 8-aligned.
+    const ptr: [*]align(2) const u16 = @ptrCast(@alignCast(&in_buf[buf_off]));
+    const text = ptr[0 .. byte_len / 2];
     if (batch_on) {
-        // The text is copied into the batch arena: `in_buf` is reused by the
-        // next call in the batch.
-        const text = std.mem.bytesAsSlice(u16, in_buf[0 .. @as(usize, chars) * 2]);
+        // Copied into the batch arena: `in_buf` is reused by the next call in
+        // the batch.
         const owned = batch_arena.allocator().dupe(u16, text) catch return E_OOM;
         _ = d.insert(&batch, at, owned) catch |e| return status(e);
         return 1;
     }
     _ = arena.reset(.retain_capacity);
-    const text = std.mem.bytesAsSlice(u16, in_buf[0 .. @as(usize, chars) * 2]);
     const op = d.localInsert(at, text) catch |e| return status(e);
     return emit(.{ .insert = op });
 }
@@ -557,7 +559,7 @@ test "abi: init, insert, render, apply from another replica" {
     defer v3_deinit();
 
     writeText(&[_]u16{ 'h', 'e', 'y' });
-    const frame_len = v3_insert(0, 3);
+    const frame_len = v3_insert(0, 0, 6);
     try testing.expect(frame_len > 0);
     try testing.expectEqual(@as(u32, 3), v3_vis_len());
     // Capture the frame before anything else writes out_buf.
@@ -613,7 +615,7 @@ test "abi: hide emits a frame and unapply refuses more than the log holds" {
     defer v3_deinit();
 
     writeText(&[_]u16{ 'a', 'b', 'c' });
-    try testing.expect(v3_insert(0, 3) > 0);
+    try testing.expect(v3_insert(0, 0, 6) > 0);
 
     const hide_len = v3_hide(1, 1);
     try testing.expect(hide_len > 0);
@@ -636,7 +638,7 @@ test "abi: show, ranged render, op bounds and the counters" {
     defer v3_deinit();
 
     writeText(&[_]u16{ 'a', 'b', 'c' });
-    try testing.expect(v3_insert(0, 3) > 0);
+    try testing.expect(v3_insert(0, 0, 6) > 0);
     const before = v3_used_bytes();
     try testing.expect(before > 0);
 
@@ -695,7 +697,7 @@ test "abi: a batch defers apply, commits as one payload, aborts free" {
     try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
     defer v3_deinit();
     writeText(&[_]u16{ 'a', 'b', 'c', 'd', 'e', 'f' });
-    const base_len = v3_insert(0, 6);
+    const base_len = v3_insert(0, 0, 12);
     try testing.expect(base_len > 0);
     // Keep the first frame: a peer needs it before the batch payload.
     const base_frame = try testing.allocator.dupe(u8, out_buf[0..@intCast(base_len)]);
@@ -705,7 +707,7 @@ test "abi: a batch defers apply, commits as one payload, aborts free" {
     // Begin: insert "XY" at 1 and hide old index 2 ('c') — pre-edit coordinates.
     try testing.expectEqual(@as(i32, 0), v3_begin_batch());
     writeText(&[_]u16{ 'X', 'Y' });
-    try testing.expectEqual(@as(i32, 1), v3_insert(1, 2));
+    try testing.expectEqual(@as(i32, 1), v3_insert(1, 0, 4));
     try testing.expectEqual(@as(i32, 1), v3_hide(2, 1));
 
     // Nothing applied yet; apply is refused while a batch is open.
@@ -719,7 +721,7 @@ test "abi: a batch defers apply, commits as one payload, aborts free" {
     // Redo the batch and commit: one payload, applied as one unit.
     try testing.expectEqual(@as(i32, 0), v3_begin_batch());
     writeText(&[_]u16{ 'X', 'Y' });
-    try testing.expectEqual(@as(i32, 1), v3_insert(1, 2));
+    try testing.expectEqual(@as(i32, 1), v3_insert(1, 0, 4));
     try testing.expectEqual(@as(i32, 1), v3_hide(2, 1));
     const payload_len = v3_commit_batch();
     try testing.expect(payload_len > 0);

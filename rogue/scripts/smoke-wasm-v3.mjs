@@ -20,7 +20,7 @@ function load() {
       insert(at, text) {
         const view = new Uint16Array(e.memory.buffer, e.v3_in_ptr(), text.length);
         for (let i = 0; i < text.length; i++) view[i] = text.charCodeAt(i);
-        const n = e.v3_insert(at, text.length);
+        const n = e.v3_insert(at, 0, text.length * 2);
         if (n < 0) throw new Error(`v3_insert -> ${n}`);
         return u8().slice(e.v3_out_ptr(), e.v3_out_ptr() + n);
       },

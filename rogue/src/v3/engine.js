@@ -282,11 +282,7 @@ export async function createEngine({
 
     /** @param {number} pos @param {number} bufOff @param {number} byteLen */
     insert(pos, bufOff, byteLen) {
-      // v3_insert reads its text from in_buf[0..]; the shell writes several
-      // runs into in_buf at increasing offsets, one writeTextAt+insert pair at
-      // a time, so move this run down before minting it.
-      if (bufOff > 0) u8().copyWithin(inPtr, inPtr + bufOff, inPtr + bufOff + byteLen)
-      const rc = exp.v3_insert(pos, byteLen / 2)
+      const rc = exp.v3_insert(pos, bufOff, byteLen)
       if (rc < 0) return fail(rc)
       batchEvents += 1
       return true
