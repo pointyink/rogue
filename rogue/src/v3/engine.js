@@ -315,6 +315,21 @@ export async function createEngine({ replica, capacity = 1 << 16, onError }) {
     readCrdtError() {
       return lastError
     },
+
+    /**
+     * The shell's payload id: the first frame's id and rank, read from the
+     * fixed v3 header (replica u16 at byte 8, seq u32 at 10, rank u32 at 14).
+     * The rank is the serialized order key the shell sorts payloads by.
+     * @param {Uint8Array} payload
+     */
+    payloadGid(payload) {
+      const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
+      return {
+        replica: v.getUint16(8, true),
+        seq: v.getUint32(10, true),
+        rank: v.getUint32(14, true),
+      }
+    },
     setDebugLogging() {
       // v3 has no debug log to gate.
     },

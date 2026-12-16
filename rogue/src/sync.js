@@ -1606,13 +1606,12 @@ export async function createRogueNode({
   /** Ops dropped at PARKED_CAP. Non-zero means our history is known-incomplete. */
   let parkedDropped = 0;
 
-  /** @typedef {{ replica: number, seq: number }} Gid */
+  /** @typedef {{ replica: number, seq: number, rank?: number }} Gid */
 
   /** The group id of a multi_op_v0 payload.
    *  @param {Uint8Array} payload @returns {Gid} */
   function gidOf(payload) {
-    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-    return { replica: view.getUint16(0, true), seq: view.getUint32(2, true) };
+    return engine.payloadGid(payload);
   }
 
   /** @param {Gid} gid @returns {string} */
@@ -1623,6 +1622,9 @@ export async function createRogueNode({
   /** Compare group ids in (seq, replica) order.
    *  @param {Gid} a @param {Gid} b @returns {number} */
   function cmpGid(a, b) {
+    // v3 gids carry the op rank and order by (rank, replica, seq); v2 gids have
+    // no rank and order by (seq, replica).
+    if (a.rank !== undefined) return (a.rank ?? 0) - (b.rank ?? 0) || a.replica - b.replica || a.seq - b.seq;
     return a.seq - b.seq || a.replica - b.replica;
   }
 

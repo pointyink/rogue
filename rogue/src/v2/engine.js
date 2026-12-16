@@ -335,6 +335,16 @@ export async function createV2Engine({ onError, replica, capacity = 1 << 16 }) {
     readCrdtError,
     renderText,
 
+    /**
+     * The shell's payload id: v2's group header (replica u16 + seq u32 at the
+     * start of the multi_op envelope).
+     * @param {Uint8Array} payload
+     */
+    payloadGid(payload) {
+      const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
+      return { replica: v.getUint16(0, true), seq: v.getUint32(2, true) }
+    },
+
     // ── the query surface the shell already speaks ─────────────────────────
     ...crdt,
     /** @param {number} ix @returns {string | null} */

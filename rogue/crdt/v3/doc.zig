@@ -1261,46 +1261,63 @@ pub const Doc = struct {
         const vis_len = self.visibleLength();
         if (vis_len == 0) return .{ .min = 0, .max = 0 };
 
-        var first: u32 = 0;
-        var last: u32 = 0;
-        var applied = true;
         switch (op.*) {
             .insert => |ins| {
+                var first: u32 = 0;
+                var last: u32 = 0;
+                var applied = true;
                 applied = self.isApplied(ins.id);
                 if (applied) {
                     first = self.slotOf(ins.id.replica, ins.id.seq);
                     last = first + @as(u32, @intCast(ins.text.len)) - 1;
                 } else {
-                    // It will land immediately after its placement predecessor.
                     first = try self.insertPred(ins);
                     last = first;
                 }
+                if (first == 0) return .{ .min = 0, .max = vis_len - 1 };
+                const floor = self.floorVisibleSlot(first);
+                const min: u32 = if (floor == 0) 0 else (self.treap.visIndexOf(floor) orelse 0);
+                if (!applied) {
+                    const next = self.nextVisibleSlot(last);
+                    const max: u32 = if (next == 0) vis_len - 1 else (self.treap.visIndexOf(next) orelse vis_len - 1);
+                    return .{ .min = min, .max = max };
+                }
+                if (self.treap.visIndexOf(last)) |ix| return .{ .min = min, .max = ix };
+                const next = self.nextVisibleSlot(last);
+                const max: u32 = if (next == 0) vis_len - 1 else (self.treap.visIndexOf(next) orelse vis_len - 1);
+                return .{ .min = min, .max = max };
             },
-            .hide => |vis| {
-                const span = try self.visTargetSpan(vis);
-                first = span.first;
-                last = span.last;
-            },
-            .show => |vis| {
-                const span = try self.visTargetSpan(vis);
-                first = span.first;
-                last = span.last;
+            .hide, .show => {
+                // Every target counts, in any order: targets from a replayed op
+                // are sorted by (replica, seq), which is not document order.
+                const vis = if (op.* == .hide) op.hide else op.show;
+                if (vis.targets.len == 0) return error.InvalidOp;
+                var mn: u32 = std.math.maxInt(u32);
+                var mx: u32 = 0;
+                for (vis.targets) |t| {
+                    if (t.len == 0) return error.InvalidOp;
+                    const end_seq = @as(u64, t.id.seq) + t.len - 1;
+                    if (end_seq > std.math.maxInt(u32)) return error.InvalidOp;
+                    const s0 = self.slotOf(t.id.replica, t.id.seq);
+                    const s1 = self.slotOf(t.id.replica, @intCast(end_seq));
+                    if (s0 == 0 or s1 == 0) return error.MissingTarget;
+                    const lo = self.floorVisibleSlot(s0);
+                    const m0: u32 = if (lo == 0) 0 else (self.treap.visIndexOf(lo) orelse 0);
+                    var m1: u32 = vis_len - 1;
+                    if (self.treap.visIndexOf(s1)) |ix| {
+                        m1 = ix;
+                    } else {
+                        const n = self.nextVisibleSlot(s1);
+                        if (n != 0) {
+                            if (self.treap.visIndexOf(n)) |ix| m1 = ix;
+                        }
+                    }
+                    if (m0 < mn) mn = m0;
+                    if (m1 > mx) mx = m1;
+                }
+                return .{ .min = mn, .max = mx };
             },
         }
-        if (first == 0) return .{ .min = 0, .max = vis_len - 1 };
-
-        const floor = self.floorVisibleSlot(first);
-        const min: u32 = if (floor == 0) 0 else (self.treap.visIndexOf(floor) orelse 0);
-
-        if (!applied) {
-            const next = self.nextVisibleSlot(last);
-            const max: u32 = if (next == 0) vis_len - 1 else (self.treap.visIndexOf(next) orelse vis_len - 1);
-            return .{ .min = min, .max = max };
-        }
-        if (self.treap.visIndexOf(last)) |ix| return .{ .min = min, .max = ix };
-        const next = self.nextVisibleSlot(last);
-        const max: u32 = if (next == 0) vis_len - 1 else (self.treap.visIndexOf(next) orelse vis_len - 1);
-        return .{ .min = min, .max = max };
     }
 
     /// Render the inclusive range between two ids. Unknown ids and inverted
