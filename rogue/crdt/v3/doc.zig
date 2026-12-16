@@ -525,26 +525,72 @@ pub const Doc = struct {
         return max + 1;
     }
 
-    pub fn localInsert(self: *Doc, vis_index: u32, text: []const u16) !InsertOp {
+    /// Pending local-edit state: ops are minted here without touching the
+    /// document, then applied together as one MultiOp — the same `apply` a
+    /// remote payload uses. Positions passed to mint are in **pre-edit**
+    /// coordinates, which is what a DMP diff emits (it does not advance its
+    /// cursor over inserts). Aborting a batch is dropping the state: nothing
+    /// was applied, so nothing needs unwinding.
+    pub const MintState = struct {
+        next_seq: u32,
+        max_rank: u32,
+        frontier: [MAX_DEPS]EventId = undefined,
+        frontier_len: u8 = 0,
+    };
+
+    pub fn mintBegin(self: *const Doc) MintState {
+        var m = MintState{ .next_seq = self.next_seq, .max_rank = self.max_rank };
+        for (self.frontier[0..self.frontier_len], 0..) |f, i| {
+            m.frontier[i] = .{ .replica = f.replica, .seq = f.seq };
+        }
+        m.frontier_len = self.frontier_len;
+        return m;
+    }
+
+    /// Each minted op chains on the previous one, so a batch is one causal
+    /// chain with one frontier head rather than k concurrent siblings (which
+    /// would push the next edit into the MAX_DEPS ceiling past 64 regions).
+    fn mintAdvance(mint: *MintState, id: EventId, rank: u32, seq_add: u32) void {
+        mint.next_seq += seq_add;
+        mint.max_rank = rank;
+        mint.frontier[0] = id;
+        mint.frontier_len = 1;
+    }
+
+    /// Mint an insert without applying it. `vis_index` is a pre-edit index.
+    pub fn mintInsert(self: *Doc, mint: *MintState, vis_index: u32, text: []const u16) !InsertOp {
         if (text.len == 0) return error.EmptyInsert;
         if (vis_index > self.treap.visibleLength()) return error.OutOfBounds;
         const anchor_slot = if (vis_index > 0) self.treap.visAt(vis_index - 1) else 0;
-        var deps_buf: [MAX_DEPS]EventId = undefined;
-        const deps = try self.frontierDeps(&deps_buf);
         var op = InsertOp{
-            .id = .{ .replica = self.replica, .seq = self.next_seq },
-            .rank = self.frontierRank(),
+            .id = .{ .replica = self.replica, .seq = mint.next_seq },
+            .rank = mint.max_rank + 1,
             .anchor = if (anchor_slot != 0) self.idOf(anchor_slot) else null,
             .text = text,
         };
-        @memcpy(op.deps[0..deps.len], deps);
-        op.deps_len = @intCast(deps.len);
-        _ = try self.applyOne(&Op{ .insert = op });
-        self.next_seq += @intCast(text.len);
+        @memcpy(op.deps[0..mint.frontier_len], mint.frontier[0..mint.frontier_len]);
+        op.deps_len = mint.frontier_len;
+        mintAdvance(mint, op.id, op.rank, @intCast(text.len));
         return op;
     }
 
-    pub fn localHide(self: *Doc, vis_index: u32, len: u32, targets_out: []Target) !VisOp {
+    /// Mint a hide or show without applying it.
+    pub fn mintVis(self: *Doc, mint: *MintState, targets: []const Target) VisOp {
+        var op = VisOp{
+            .id = .{ .replica = self.replica, .seq = mint.next_seq },
+            .rank = mint.max_rank + 1,
+            .targets = targets,
+        };
+        @memcpy(op.deps[0..mint.frontier_len], mint.frontier[0..mint.frontier_len]);
+        op.deps_len = mint.frontier_len;
+        mintAdvance(mint, op.id, op.rank, 1);
+        return op;
+    }
+
+    /// Mint a hide of `len` visible characters at a pre-edit index, coalescing
+    /// consecutive same-replica runs into targets. Does not advance `mint` if
+    /// the range is out of bounds or `targets_out` is too small.
+    pub fn mintHide(self: *Doc, mint: *MintState, vis_index: u32, len: u32, targets_out: []Target) !VisOp {
         if (len == 0) return error.EmptyHide;
         var n: usize = 0;
         var i: u32 = 0;
@@ -562,33 +608,46 @@ pub const Doc = struct {
                 n += 1;
             }
         }
-        return self.pushVisibility(.hide, targets_out[0..n]);
+        return self.mintVis(mint, targets_out[0..n]);
+    }
+
+    /// Apply minted ops as one unit and commit the minted clock. On failure
+    /// `apply` rolls the batch back and the clock is left untouched.
+    pub fn applyMinted(self: *Doc, mint: *const MintState, ops: []const Op) !u32 {
+        const n = try self.apply(MultiOp.init(ops));
+        self.next_seq = mint.next_seq;
+        return n;
+    }
+
+    pub fn localInsert(self: *Doc, vis_index: u32, text: []const u16) !InsertOp {
+        var mint = self.mintBegin();
+        const op = try self.mintInsert(&mint, vis_index, text);
+        _ = try self.applyOne(&Op{ .insert = op });
+        self.next_seq = mint.next_seq;
+        return op;
+    }
+
+    pub fn localHide(self: *Doc, vis_index: u32, len: u32, targets_out: []Target) !VisOp {
+        var mint = self.mintBegin();
+        const op = try self.mintHide(&mint, vis_index, len, targets_out);
+        _ = try self.applyOne(&Op{ .hide = op });
+        self.next_seq = mint.next_seq;
+        return op;
     }
 
     pub fn localHideTargets(self: *Doc, targets: []const Target) !VisOp {
-        return self.pushVisibility(.hide, targets);
+        var mint = self.mintBegin();
+        const op = self.mintVis(&mint, targets);
+        _ = try self.applyOne(&Op{ .hide = op });
+        self.next_seq = mint.next_seq;
+        return op;
     }
 
     pub fn localShow(self: *Doc, targets: []const Target) !VisOp {
-        return self.pushVisibility(.show, targets);
-    }
-
-    fn pushVisibility(self: *Doc, kind: enum { hide, show }, targets: []const Target) !VisOp {
-        var deps_buf: [MAX_DEPS]EventId = undefined;
-        const deps = try self.frontierDeps(&deps_buf);
-        var op = VisOp{
-            .id = .{ .replica = self.replica, .seq = self.next_seq },
-            .rank = self.frontierRank(),
-            .targets = targets,
-        };
-        @memcpy(op.deps[0..deps.len], deps);
-        op.deps_len = @intCast(deps.len);
-        const tagged: Op = switch (kind) {
-            .hide => .{ .hide = op },
-            .show => .{ .show = op },
-        };
-        _ = try self.applyOne(&tagged);
-        self.next_seq += 1;
+        var mint = self.mintBegin();
+        const op = self.mintVis(&mint, targets);
+        _ = try self.applyOne(&Op{ .show = op });
+        self.next_seq = mint.next_seq;
         return op;
     }
 
@@ -2020,4 +2079,54 @@ test "op bounds reject a target length past the run" {
     // In range but past the run: the end slot does not exist.
     hide.targets = &[_]Target{.{ .id = b, .len = 5 }};
     try std.testing.expectError(error.MissingTarget, doc.opVisBounds(&Op{ .hide = hide }));
+}
+
+test "mint leaves the doc untouched; positions stay pre-edit until apply" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c', 'd', 'e', 'f' });
+    const applied_before = doc.appliedCount();
+    const seq_before = doc.next_seq;
+
+    var mint = doc.mintBegin();
+    var targets: [4]Target = undefined;
+    const ins = try doc.mintInsert(&mint, 1, &[_]u16{ 'X', 'Y' });
+    // Old index 2 is 'c' — pre-edit coordinates, so the earlier insert does not
+    // shift it the way it would if `ins` had been applied.
+    const hide = try doc.mintHide(&mint, 2, 1, &targets);
+
+    // Nothing has changed yet.
+    try expectRender(&doc, "abcdef");
+    try std.testing.expectEqual(applied_before, doc.appliedCount());
+    try std.testing.expectEqual(seq_before, doc.next_seq);
+
+    // The batch is one causal chain.
+    try std.testing.expectEqual(@as(u8, 1), ins.deps_len);
+    try std.testing.expectEqual(ins.id, hide.deps[0]);
+    try std.testing.expectEqual(ins.rank + 1, hide.rank);
+    try std.testing.expectEqual(@as(u32, 3), hide.targets[0].id.seq); // 'c'
+
+    const ops = [_]Op{ .{ .insert = ins }, .{ .hide = hide } };
+    try std.testing.expectEqual(@as(u32, 2), try doc.applyMinted(&mint, &ops));
+    try expectRender(&doc, "aXYbdef");
+    try std.testing.expectEqual(seq_before + 3, doc.next_seq);
+}
+
+test "aborting a mint batch changes nothing; a failed mint does not advance" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b' });
+
+    // Out-of-bounds hide errors and leaves the mint state where it was.
+    var mint = doc.mintBegin();
+    var targets: [4]Target = undefined;
+    try std.testing.expectError(error.OutOfBounds, doc.mintHide(&mint, 1, 5, &targets));
+    try std.testing.expectEqual(doc.next_seq, mint.next_seq);
+    const ins = try doc.mintInsert(&mint, 2, &[_]u16{'c'});
+    try std.testing.expectEqual(doc.next_seq, ins.id.seq);
+
+    // Abandon the batch and edit normally: the id is reused, nothing leaked.
+    const after = try doc.localInsert(2, &[_]u16{'z'});
+    try std.testing.expectEqual(ins.id.seq, after.id.seq);
+    try expectRender(&doc, "abz");
 }

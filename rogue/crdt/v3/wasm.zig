@@ -54,6 +54,15 @@ var out_buf: [out_cap]u8 align(8) = undefined;
 var doc: ?*Doc = null;
 var out_len: u32 = 0;
 
+/// Local-edit batch: minted ops live here until `v3_commit_batch` applies them
+/// as one MultiOp (the same call remote payloads use). Their targets and the op
+/// array are arena-allocated, so dropping the arena aborts the batch without
+/// touching the document.
+var batch_on = false;
+var mint_state: Doc.MintState = undefined;
+var batch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+var batch_ops: std.ArrayListUnmanaged(Op) = .empty;
+
 /// Counts live bytes so the host can report real CRDT memory instead of
 /// `memory.buffer.byteLength`, which over-reports by the static buffers.
 const Counting = struct {
@@ -166,6 +175,9 @@ export fn v3_out_len() u32 {
 /// doubling from there. 0 on success.
 export fn v3_init(replica: u16, cap: u32) i32 {
     if (replica == 0) return E_INVALID;
+    batch_on = false;
+    batch_ops = .empty;
+    _ = batch_arena.reset(.retain_capacity);
     if (doc) |d| {
         d.deinit();
         counting.allocator().destroy(d);
@@ -185,6 +197,9 @@ export fn v3_init(replica: u16, cap: u32) i32 {
 }
 
 export fn v3_deinit() void {
+    batch_on = false;
+    batch_ops = .empty;
+    _ = batch_arena.reset(.retain_capacity);
     if (doc) |d| {
         d.deinit();
         counting.allocator().destroy(d);
@@ -272,11 +287,61 @@ fn decodePayload(a: std.mem.Allocator, bytes: []const u8) ![]Op {
     return ops;
 }
 
+/// Start a local-edit batch. Positions passed to `v3_insert`/`v3_hide` are
+/// pre-edit coordinates, exactly what the shell's diff emits.
+export fn v3_begin_batch() i32 {
+    if (doc == null) return E_STATE;
+    if (batch_on) return E_STATE;
+    _ = batch_arena.reset(.retain_capacity);
+    batch_ops = .empty;
+    mint_state = doc.?.mintBegin();
+    batch_on = true;
+    return 0;
+}
+
+/// Drop the batch. Nothing was applied, so there is nothing to unwind.
+export fn v3_abort_batch() void {
+    batch_on = false;
+    _ = batch_arena.reset(.retain_capacity);
+    batch_ops = .empty;
+}
+
+/// Apply the batch as one MultiOp and write the concatenated frames to
+/// `out_buf`. Returns the payload byte length (0 if the batch is empty) or a
+/// negative status; on failure `apply` has rolled the document back.
+export fn v3_commit_batch() i32 {
+    const d = doc orelse return E_STATE;
+    if (!batch_on) return E_STATE;
+    batch_on = false;
+    defer {
+        _ = batch_arena.reset(.retain_capacity);
+        batch_ops = .empty;
+    }
+    if (batch_ops.items.len == 0) {
+        out_len = 0;
+        return 0;
+    }
+
+    _ = arena.reset(.retain_capacity);
+    var total: usize = 0;
+    for (batch_ops.items) |op| {
+        const bytes = codec.encode(arena.allocator(), op) catch return E_OOM;
+        if (total + bytes.len > out_cap) return E_OVERFLOW;
+        @memcpy(out_buf[total..][0..bytes.len], bytes);
+        total += bytes.len;
+    }
+
+    _ = d.applyMinted(&mint_state, batch_ops.items) catch |e| return status(e);
+    out_len = @intCast(total);
+    return @intCast(total);
+}
+
 /// Apply one payload (frames concatenated in serialized order) as one unit.
 /// Returns the number of events applied (already-applied ops are skipped), or a
 /// negative status. On any error the payload is not partially applied.
 export fn v3_apply(len: u32) i32 {
     const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
     if (len == 0 or len > in_cap) return E_INVALID;
     _ = arena.reset(.retain_capacity);
     const ops = decodePayload(arena.allocator(), in_buf[0..len]) catch return E_INVALID;
@@ -289,6 +354,7 @@ export fn v3_apply(len: u32) i32 {
 /// desync the caller).
 export fn v3_unapply(n: u32) i32 {
     const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
     if (n > d.appliedCount()) return E_BAD_UNWIND;
     const removed = d.unapply(n) catch |e| return status(e);
     return @intCast(removed);
@@ -313,6 +379,16 @@ fn emit(op: Op) i32 {
 export fn v3_insert(at: u32, chars: u32) i32 {
     const d = doc orelse return E_STATE;
     if (chars == 0 or @as(usize, chars) * 2 > in_cap) return E_INVALID;
+    if (batch_on) {
+        // The text is copied into the batch arena: `in_buf` is reused by the
+        // next call in the batch.
+        const text = std.mem.bytesAsSlice(u16, in_buf[0 .. @as(usize, chars) * 2]);
+        const owned = batch_arena.allocator().dupe(u16, text) catch return E_OOM;
+        var op = d.mintInsert(&mint_state, at, owned) catch |e| return status(e);
+        op.text = owned;
+        batch_ops.append(batch_arena.allocator(), .{ .insert = op }) catch return E_OOM;
+        return 1;
+    }
     _ = arena.reset(.retain_capacity);
     const text = std.mem.bytesAsSlice(u16, in_buf[0 .. @as(usize, chars) * 2]);
     const op = d.localInsert(at, text) catch |e| return status(e);
@@ -324,8 +400,14 @@ export fn v3_insert(at: u32, chars: u32) i32 {
 export fn v3_hide(at: u32, len: u32) i32 {
     const d = doc orelse return E_STATE;
     if (len == 0) return E_INVALID;
-    _ = arena.reset(.retain_capacity);
     const cap: usize = @min(@as(usize, len), 65536);
+    if (batch_on) {
+        const buf = batch_arena.allocator().alloc(Target, cap) catch return E_OOM;
+        const op = d.mintHide(&mint_state, at, len, buf) catch |e| return status(e);
+        batch_ops.append(batch_arena.allocator(), .{ .hide = op }) catch return E_OOM;
+        return 1;
+    }
+    _ = arena.reset(.retain_capacity);
     const targets = arena.allocator().alloc(Target, cap) catch return E_OOM;
     const op = d.localHide(at, len, targets) catch |e| return status(e);
     return emit(.{ .hide = op });
@@ -341,14 +423,22 @@ export fn v3_show(len: u32) i32 {
     // u64: on wasm32 `usize` is u32 and `count * 12` can wrap past the guard.
     if (count == 0 or 4 + @as(u64, count) * 12 > len) return E_INVALID;
 
-    _ = arena.reset(.retain_capacity);
-    const targets = arena.allocator().alloc(Target, count) catch return E_OOM;
+    const alloc = if (batch_on) batch_arena.allocator() else blk: {
+        _ = arena.reset(.retain_capacity);
+        break :blk arena.allocator();
+    };
+    const targets = alloc.alloc(Target, count) catch return E_OOM;
     for (targets, 0..) |*t, i| {
         const off = 4 + i * 12;
         const id = std.mem.readInt(u64, in_buf[off..][0..8], .little);
         const n = std.mem.readInt(u32, in_buf[off + 8 ..][0..4], .little);
         const parsed = unpackId(id) orelse return E_INVALID;
         t.* = .{ .id = parsed, .len = n };
+    }
+    if (batch_on) {
+        const op = d.mintVis(&mint_state, targets);
+        batch_ops.append(alloc, .{ .show = op }) catch return E_OOM;
+        return 1;
     }
     const op = d.localShow(targets) catch |e| return status(e);
     return emit(.{ .show = op });
@@ -587,4 +677,58 @@ test "abi: show, ranged render, op bounds and the counters" {
     try testing.expect(v3_reserve(1000) == 0);
     try testing.expectEqual(@as(u32, 3), v3_total_len());
     try testing.expect(v3_used_bytes() >= before);
+}
+
+test "abi: a batch mints without applying, commits as one payload, aborts free" {
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+    writeText(&[_]u16{ 'a', 'b', 'c', 'd', 'e', 'f' });
+    const base_len = v3_insert(0, 6);
+    try testing.expect(base_len > 0);
+    // Keep the first frame: a peer needs it before the batch payload.
+    const base_frame = try testing.allocator.dupe(u8, out_buf[0..@intCast(base_len)]);
+    defer testing.allocator.free(base_frame);
+    try testing.expectEqual(@as(i32, 12), v3_render());
+
+    // Begin: insert "XY" at 1 and hide old index 2 ('c') — pre-edit coordinates.
+    try testing.expectEqual(@as(i32, 0), v3_begin_batch());
+    writeText(&[_]u16{ 'X', 'Y' });
+    try testing.expectEqual(@as(i32, 1), v3_insert(1, 2));
+    try testing.expectEqual(@as(i32, 1), v3_hide(2, 1));
+
+    // Nothing applied yet; apply is refused while a batch is open.
+    try testing.expectEqual(@as(i32, 12), v3_render());
+    try testing.expectEqual(E_STATE, v3_apply(4));
+
+    // Abort discards it: the doc never moved.
+    v3_abort_batch();
+    try testing.expectEqual(@as(i32, 12), v3_render());
+
+    // Redo the batch and commit: one payload, applied as one unit.
+    try testing.expectEqual(@as(i32, 0), v3_begin_batch());
+    writeText(&[_]u16{ 'X', 'Y' });
+    try testing.expectEqual(@as(i32, 1), v3_insert(1, 2));
+    try testing.expectEqual(@as(i32, 1), v3_hide(2, 1));
+    const payload_len = v3_commit_batch();
+    try testing.expect(payload_len > 0);
+    // Copy before render overwrites out_buf.
+    const payload = try testing.allocator.dupe(u8, out_buf[0..@intCast(payload_len)]);
+    defer testing.allocator.free(payload);
+    const rendered = v3_render();
+    try testing.expectEqual(@as(i32, 14), rendered); // "aXYbdef"
+    const text = try readOut(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'a', 'X', 'Y', 'b', 'd', 'e', 'f' }, text);
+
+    // The payload is one unit: a fresh replica applies it as one, and
+    // redelivery is a no-op.
+    v3_deinit();
+    try testing.expectEqual(@as(i32, 0), v3_init(2, 64));
+    @memcpy(in_buf[0..base_frame.len], base_frame);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(base_frame.len)));
+    @memcpy(in_buf[0..payload.len], payload);
+    try testing.expectEqual(@as(i32, 2), v3_apply(@intCast(payload.len)));
+    try testing.expectEqual(@as(i32, 14), v3_render());
+    @memcpy(in_buf[0..payload.len], payload);
+    try testing.expectEqual(@as(i32, 0), v3_apply(@intCast(payload.len)));
 }
