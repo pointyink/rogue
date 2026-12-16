@@ -382,6 +382,7 @@ export fn v3_cursor() u64 {
 }
 
 fn emitStep(step: *Doc.Step) i32 {
+    _ = arena.reset(.retain_capacity);
     const rc = emit(step.op);
     if (rc < 0) return rc;
     last_cursor = if (step.cursor) |c| packId(c) else 0;
@@ -393,6 +394,7 @@ fn emitStep(step: *Doc.Step) i32 {
 /// length, 0 when there is nothing to undo, or a negative status (an unknown
 /// cursor is E_UNKNOWN_ID).
 export fn v3_undo(cursor: u64) i32 {
+    last_cursor = 0;
     const d = doc orelse return E_STATE;
     if (batch_on) return E_STATE;
     var cur: ?EventId = null;
@@ -409,6 +411,7 @@ export fn v3_undo(cursor: u64) i32 {
 /// Redo the op named by `cursor` as a fresh op. 0 when cursor is 0 or there is
 /// nothing to redo.
 export fn v3_redo(cursor: u64) i32 {
+    last_cursor = 0;
     const d = doc orelse return E_STATE;
     if (batch_on) return E_STATE;
     if (cursor == 0) {

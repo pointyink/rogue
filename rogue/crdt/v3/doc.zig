@@ -1076,12 +1076,20 @@ pub const Doc = struct {
         return batch.first;
     }
 
+    fn findRecordIndex(self: *const Doc, id: EventId) ?usize {
+        for (self.applied_log.items, 0..) |rec, i| {
+            if (recordId(rec).eql(id)) return i;
+        }
+        return null;
+    }
+
     /// Undo the greatest applied op authored by this replica below `cursor` (the
     /// top of the log when `cursor` is null), as a new compensating op. Returns
-    /// null when there is nothing below the cursor; an unknown cursor errors.
+    /// null when there is nothing below the cursor; an unknown cursor (not an
+    /// applied event in this doc's log) errors — same rule as redo.
     pub fn undoOp(self: *Doc, cursor: ?EventId) !?Step {
         if (cursor) |c| {
-            if (self.appliedRank(c) == null) return error.UnknownId;
+            if (self.appliedRank(c) == null or self.findRecordIndex(c) == null) return error.UnknownId;
         }
         var best: ?usize = null;
         for (self.applied_log.items, 0..) |rec, i| {
@@ -1127,16 +1135,8 @@ pub const Doc = struct {
     /// after `cursor` in order (null at the end).
     pub fn redoOp(self: *Doc, cursor: ?EventId) !?Step {
         const c = cursor orelse return null;
-        if (self.appliedRank(c) == null) return error.UnknownId;
-
-        var found: ?Applied = null;
-        for (self.applied_log.items) |rec| {
-            if (recordId(rec).eql(c)) {
-                found = rec;
-                break;
-            }
-        }
-        const rec = found orelse return error.UnknownId;
+        const idx = self.findRecordIndex(c) orelse return error.UnknownId;
+        const rec = self.applied_log.items[idx];
 
         var step: Step = undefined;
         switch (rec) {
@@ -2510,4 +2510,63 @@ test "undo walks back in rank order as edits; redo re-applies; author filter" {
     try std.testing.expectError(error.UnknownId, a.redoOp(.{ .replica = 9, .seq = 9 }));
     // Redo with no cursor is nothing to redo.
     try std.testing.expectEqual(@as(?Doc.Step, null), try a.redoOp(null));
+}
+
+test "undo/redo of a hide and of a show; interleaved peer rank; restored doc has no undo" {
+    var a = try Doc.init(std.testing.allocator, 1, 64);
+    defer a.deinit();
+    _ = try a.localInsert(0, &[_]u16{ 'a', 'b', 'c', 'd' });
+    var buf: [4]Target = undefined;
+    const hide = try a.localHide(1, 2, &buf); // hide b,c
+    try expectRender(&a, "ad");
+
+    // Undo the hide = show its targets; redo the hide again.
+    var u = (try a.undoOp(null)) orelse return error.NoUndo;
+    defer a.freeStep(&u);
+    try std.testing.expectEqual(hide.id, u.cursor.?);
+    try expectRender(&a, "abcd");
+    try std.testing.expectEqual(std.meta.Tag(Op).show, std.meta.activeTag(u.op));
+    var r = (try a.redoOp(u.cursor)) orelse return error.NoRedo;
+    defer a.freeStep(&r);
+    try expectRender(&a, "ad");
+
+    // Undo of a show = hide again.
+    const show = try a.localShow(&[_]Target{.{ .id = .{ .replica = 1, .seq = 2 }, .len = 2 }});
+    try expectRender(&a, "abcd");
+    var us = (try a.undoOp(null)) orelse return error.NoUndo2;
+    defer a.freeStep(&us);
+    try std.testing.expectEqual(show.id, us.cursor.?);
+    try expectRender(&a, "ad");
+
+    // A snapshot-restored doc has no log: undo is null, and both undo and redo
+    // reject an id that is not in its log.
+    var snap = try a.snapshotAlloc(std.testing.allocator);
+    defer snap.deinit();
+    var restored = try Doc.fromSnapshot(std.testing.allocator, &snap, 9);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(?Doc.Step, null), try restored.undoOp(null));
+    try std.testing.expectError(error.UnknownId, restored.undoOp(hide.id));
+    try std.testing.expectError(error.UnknownId, restored.redoOp(hide.id));
+}
+
+test "undo skips a peer op whose rank sits between two self-ops" {
+    var a = try Doc.init(std.testing.allocator, 1, 64);
+    defer a.deinit();
+    var b = try Doc.init(std.testing.allocator, 2, 64);
+    defer b.deinit();
+    const o1 = try a.localInsert(0, &[_]u16{ 'a', 'b' }); // r1 rank1
+    _ = try b.apply(MultiOp.one(&Op{ .insert = o1 }));
+    const bop = try b.localInsert(2, &[_]u16{'B'}); // r2 rank2
+    _ = try a.apply(MultiOp.one(&Op{ .insert = bop }));
+    const o2 = try a.localInsert(3, &[_]u16{'Z'}); // r1 rank3
+    try expectRender(&a, "abBZ");
+
+    var s1 = (try a.undoOp(null)) orelse return error.NoUndo;
+    defer a.freeStep(&s1);
+    try std.testing.expectEqual(o2.id, s1.cursor.?);
+    try expectRender(&a, "abB");
+    var s2 = (try a.undoOp(s1.cursor)) orelse return error.NoUndo2;
+    defer a.freeStep(&s2);
+    try std.testing.expectEqual(o1.id, s2.cursor.?);
+    try expectRender(&a, "B");
 }
