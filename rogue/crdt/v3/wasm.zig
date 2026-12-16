@@ -13,7 +13,8 @@
 //!
 //! `v3_apply` takes a *payload*: frames concatenated in serialized order,
 //! applied as one MultiOp, all-or-nothing. `v3_insert`/`v3_hide`/`v3_show`
-//! mint a local op and write its encoded frame to `out_buf`.
+//! add a local op to the open batch (or, outside a batch, apply it immediately
+//! and write its encoded frame to `out_buf`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -175,7 +176,7 @@ export fn v3_out_len() u32 {
 export fn v3_init(replica: u16, cap: u32) i32 {
     if (replica == 0) return E_INVALID;
     if (batch_on) {
-        if (doc) |d| d.batchAbort(&batch);
+        if (doc) |d| d.abortBatch(&batch);
     }
     batch_on = false;
     _ = batch_arena.reset(.retain_capacity);
@@ -199,7 +200,7 @@ export fn v3_init(replica: u16, cap: u32) i32 {
 
 export fn v3_deinit() void {
     if (batch_on) {
-        if (doc) |d| d.batchAbort(&batch);
+        if (doc) |d| d.abortBatch(&batch);
     }
     batch_on = false;
     _ = batch_arena.reset(.retain_capacity);
@@ -296,7 +297,7 @@ export fn v3_begin_batch() i32 {
     const d = doc orelse return E_STATE;
     if (batch_on) return E_STATE;
     _ = batch_arena.reset(.retain_capacity);
-    batch = d.batchBegin();
+    batch = d.beginBatch();
     batch_on = true;
     return 0;
 }
@@ -304,7 +305,7 @@ export fn v3_begin_batch() i32 {
 /// Drop the batch. Nothing was applied, so there is nothing to unwind.
 export fn v3_abort_batch() void {
     if (batch_on) {
-        if (doc) |d| d.batchAbort(&batch);
+        if (doc) |d| d.abortBatch(&batch);
     }
     batch_on = false;
     _ = batch_arena.reset(.retain_capacity);
@@ -319,7 +320,7 @@ export fn v3_commit_batch() i32 {
     batch_on = false;
     defer _ = batch_arena.reset(.retain_capacity);
     if (batch.ops.items.len == 0) {
-        d.batchAbort(&batch);
+        d.abortBatch(&batch);
         out_len = 0;
         return 0;
     }
@@ -329,11 +330,11 @@ export fn v3_commit_batch() i32 {
     var total: usize = 0;
     for (batch.ops.items) |op| {
         const bytes = codec.encode(arena.allocator(), op) catch {
-            d.batchAbort(&batch);
+            d.abortBatch(&batch);
             return E_OOM;
         };
         if (total + bytes.len > out_cap) {
-            d.batchAbort(&batch);
+            d.abortBatch(&batch);
             return E_OVERFLOW;
         }
         @memcpy(out_buf[total..][0..bytes.len], bytes);
@@ -341,7 +342,7 @@ export fn v3_commit_batch() i32 {
     }
 
     // batchCommit rolls back and aborts on failure, and commits + aborts on success.
-    _ = d.batchCommit(&batch) catch |e| return status(e);
+    _ = d.commitBatch(&batch) catch |e| return status(e);
     out_len = @intCast(total);
     return @intCast(total);
 }
@@ -394,7 +395,7 @@ export fn v3_insert(at: u32, chars: u32) i32 {
         // next call in the batch.
         const text = std.mem.bytesAsSlice(u16, in_buf[0 .. @as(usize, chars) * 2]);
         const owned = batch_arena.allocator().dupe(u16, text) catch return E_OOM;
-        _ = d.batchInsert(&batch, at, owned) catch |e| return status(e);
+        _ = d.insert(&batch, at, owned) catch |e| return status(e);
         return 1;
     }
     _ = arena.reset(.retain_capacity);
@@ -411,7 +412,7 @@ export fn v3_hide(at: u32, len: u32) i32 {
     const cap: usize = @min(@as(usize, len), 65536);
     if (batch_on) {
         const buf = batch_arena.allocator().alloc(Target, cap) catch return E_OOM;
-        _ = d.batchHide(&batch, at, len, buf) catch |e| return status(e);
+        _ = d.hide(&batch, at, len, buf) catch |e| return status(e);
         return 1;
     }
     _ = arena.reset(.retain_capacity);
@@ -443,7 +444,7 @@ export fn v3_show(len: u32) i32 {
         t.* = .{ .id = parsed, .len = n };
     }
     if (batch_on) {
-        _ = d.batchShow(&batch, targets) catch |e| return status(e);
+        _ = d.show(&batch, targets) catch |e| return status(e);
         return 1;
     }
     const op = d.localShow(targets) catch |e| return status(e);
@@ -685,7 +686,7 @@ test "abi: show, ranged render, op bounds and the counters" {
     try testing.expect(v3_used_bytes() >= before);
 }
 
-test "abi: a batch mints without applying, commits as one payload, aborts free" {
+test "abi: a batch defers apply, commits as one payload, aborts free" {
     try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
     defer v3_deinit();
     writeText(&[_]u16{ 'a', 'b', 'c', 'd', 'e', 'f' });
