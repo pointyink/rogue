@@ -54,14 +54,13 @@ var out_buf: [out_cap]u8 align(8) = undefined;
 var doc: ?*Doc = null;
 var out_len: u32 = 0;
 
-/// Local-edit batch: minted ops live here until `v3_commit_batch` applies them
-/// as one MultiOp (the same call remote payloads use). Their targets and the op
-/// array are arena-allocated, so dropping the arena aborts the batch without
-/// touching the document.
+/// The open local-edit batch (`Doc.Batch`), applied as one MultiOp by
+/// `v3_commit_batch` — the same call remote payloads use. Text and target
+/// buffers are arena-allocated because `in_buf` is reused between calls in the
+/// batch; dropping the arena and the batch aborts without touching the document.
 var batch_on = false;
-var mint_state: Doc.MintState = undefined;
+var batch: Doc.Batch = undefined;
 var batch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-var batch_ops: std.ArrayListUnmanaged(Op) = .empty;
 
 /// Counts live bytes so the host can report real CRDT memory instead of
 /// `memory.buffer.byteLength`, which over-reports by the static buffers.
@@ -175,8 +174,10 @@ export fn v3_out_len() u32 {
 /// doubling from there. 0 on success.
 export fn v3_init(replica: u16, cap: u32) i32 {
     if (replica == 0) return E_INVALID;
+    if (batch_on) {
+        if (doc) |d| d.batchAbort(&batch);
+    }
     batch_on = false;
-    batch_ops = .empty;
     _ = batch_arena.reset(.retain_capacity);
     if (doc) |d| {
         d.deinit();
@@ -197,8 +198,10 @@ export fn v3_init(replica: u16, cap: u32) i32 {
 }
 
 export fn v3_deinit() void {
+    if (batch_on) {
+        if (doc) |d| d.batchAbort(&batch);
+    }
     batch_on = false;
-    batch_ops = .empty;
     _ = batch_arena.reset(.retain_capacity);
     if (doc) |d| {
         d.deinit();
@@ -290,20 +293,21 @@ fn decodePayload(a: std.mem.Allocator, bytes: []const u8) ![]Op {
 /// Start a local-edit batch. Positions passed to `v3_insert`/`v3_hide` are
 /// pre-edit coordinates, exactly what the shell's diff emits.
 export fn v3_begin_batch() i32 {
-    if (doc == null) return E_STATE;
+    const d = doc orelse return E_STATE;
     if (batch_on) return E_STATE;
     _ = batch_arena.reset(.retain_capacity);
-    batch_ops = .empty;
-    mint_state = doc.?.mintBegin();
+    batch = d.batchBegin();
     batch_on = true;
     return 0;
 }
 
 /// Drop the batch. Nothing was applied, so there is nothing to unwind.
 export fn v3_abort_batch() void {
+    if (batch_on) {
+        if (doc) |d| d.batchAbort(&batch);
+    }
     batch_on = false;
     _ = batch_arena.reset(.retain_capacity);
-    batch_ops = .empty;
 }
 
 /// Apply the batch as one MultiOp and write the concatenated frames to
@@ -313,25 +317,31 @@ export fn v3_commit_batch() i32 {
     const d = doc orelse return E_STATE;
     if (!batch_on) return E_STATE;
     batch_on = false;
-    defer {
-        _ = batch_arena.reset(.retain_capacity);
-        batch_ops = .empty;
-    }
-    if (batch_ops.items.len == 0) {
+    defer _ = batch_arena.reset(.retain_capacity);
+    if (batch.ops.items.len == 0) {
+        d.batchAbort(&batch);
         out_len = 0;
         return 0;
     }
 
+    // Encode before commit: commit consumes the batch.
     _ = arena.reset(.retain_capacity);
     var total: usize = 0;
-    for (batch_ops.items) |op| {
-        const bytes = codec.encode(arena.allocator(), op) catch return E_OOM;
-        if (total + bytes.len > out_cap) return E_OVERFLOW;
+    for (batch.ops.items) |op| {
+        const bytes = codec.encode(arena.allocator(), op) catch {
+            d.batchAbort(&batch);
+            return E_OOM;
+        };
+        if (total + bytes.len > out_cap) {
+            d.batchAbort(&batch);
+            return E_OVERFLOW;
+        }
         @memcpy(out_buf[total..][0..bytes.len], bytes);
         total += bytes.len;
     }
 
-    _ = d.applyMinted(&mint_state, batch_ops.items) catch |e| return status(e);
+    // batchCommit rolls back and aborts on failure, and commits + aborts on success.
+    _ = d.batchCommit(&batch) catch |e| return status(e);
     out_len = @intCast(total);
     return @intCast(total);
 }
@@ -384,9 +394,7 @@ export fn v3_insert(at: u32, chars: u32) i32 {
         // next call in the batch.
         const text = std.mem.bytesAsSlice(u16, in_buf[0 .. @as(usize, chars) * 2]);
         const owned = batch_arena.allocator().dupe(u16, text) catch return E_OOM;
-        var op = d.mintInsert(&mint_state, at, owned) catch |e| return status(e);
-        op.text = owned;
-        batch_ops.append(batch_arena.allocator(), .{ .insert = op }) catch return E_OOM;
+        _ = d.batchInsert(&batch, at, owned) catch |e| return status(e);
         return 1;
     }
     _ = arena.reset(.retain_capacity);
@@ -403,8 +411,7 @@ export fn v3_hide(at: u32, len: u32) i32 {
     const cap: usize = @min(@as(usize, len), 65536);
     if (batch_on) {
         const buf = batch_arena.allocator().alloc(Target, cap) catch return E_OOM;
-        const op = d.mintHide(&mint_state, at, len, buf) catch |e| return status(e);
-        batch_ops.append(batch_arena.allocator(), .{ .hide = op }) catch return E_OOM;
+        _ = d.batchHide(&batch, at, len, buf) catch |e| return status(e);
         return 1;
     }
     _ = arena.reset(.retain_capacity);
@@ -436,8 +443,7 @@ export fn v3_show(len: u32) i32 {
         t.* = .{ .id = parsed, .len = n };
     }
     if (batch_on) {
-        const op = d.mintVis(&mint_state, targets);
-        batch_ops.append(alloc, .{ .show = op }) catch return E_OOM;
+        _ = d.batchShow(&batch, targets) catch |e| return status(e);
         return 1;
     }
     const op = d.localShow(targets) catch |e| return status(e);
