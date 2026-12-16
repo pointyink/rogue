@@ -537,16 +537,59 @@ pub const Doc = struct {
         max_rank: u32,
         frontier: [MAX_DEPS]EventId = undefined,
         frontier_len: u8 = 0,
-        ops: std.ArrayListUnmanaged(Op) = .empty,
+        /// The doc's clock when the batch opened. A batch is a snapshot of it,
+        /// so anything applied while the batch is open would collide with the
+        /// minted ids; `batchEnsureFresh` refuses that instead of letting
+        /// `apply` mistake the collision for redelivery and drop the edit.
+        base_next_seq: u32,
+        base_max_rank: u32,
+        /// First op lives inline: the common one-op edit allocates nothing.
+        first: Op = undefined,
+        extra: std.ArrayListUnmanaged(Op) = .empty,
+        count: u32 = 0,
+
+        /// The batch's ops in order.
+        pub fn ops(self: *const Batch) []const Op {
+            if (self.count == 0) return &.{};
+            if (self.count == 1) {
+                const p: [*]const Op = @ptrCast(&self.first);
+                return p[0..1];
+            }
+            return self.extra.items;
+        }
     };
 
-    pub fn beginBatch(self: *const Doc) Batch {
-        var b = Batch{ .next_seq = self.next_seq, .max_rank = self.max_rank };
-        for (self.frontier[0..self.frontier_len], 0..) |f, i| {
-            b.frontier[i] = .{ .replica = f.replica, .seq = f.seq };
+    fn batchAdd(self: *Doc, batch: *Batch, op: Op) !void {
+        if (batch.count == 0) {
+            batch.first = op;
+            batch.count = 1;
+            return;
         }
-        b.frontier_len = self.frontier_len;
-        return b;
+        if (batch.count == 1) try batch.extra.append(self.allocator, batch.first);
+        try batch.extra.append(self.allocator, op);
+        batch.count += 1;
+    }
+
+    fn batchEnsureFresh(self: *const Doc, batch: *const Batch) !void {
+        if (batch.base_next_seq != self.next_seq or batch.base_max_rank != self.max_rank) {
+            return error.StaleBatch;
+        }
+    }
+
+    /// Fill `batch` in place (it is a ~1 KB struct; returning it by value copied
+    /// that on every keystroke).
+    pub fn beginBatch(self: *const Doc, batch: *Batch) void {
+        batch.* = undefined;
+        batch.next_seq = self.next_seq;
+        batch.max_rank = self.max_rank;
+        batch.base_next_seq = self.next_seq;
+        batch.base_max_rank = self.max_rank;
+        for (self.frontier[0..self.frontier_len], 0..) |f, i| {
+            batch.frontier[i] = .{ .replica = f.replica, .seq = f.seq };
+        }
+        batch.frontier_len = self.frontier_len;
+        batch.extra = .empty;
+        batch.count = 0;
     }
 
     /// Each op in a batch chains on the previous one, so a batch is one causal
@@ -562,6 +605,7 @@ pub const Doc = struct {
     /// Add an insert to the batch without applying it. `vis_index` is a
     /// pre-edit index.
     pub fn insert(self: *Doc, batch: *Batch, vis_index: u32, text: []const u16) !InsertOp {
+        try self.batchEnsureFresh(batch);
         if (text.len == 0) return error.EmptyInsert;
         if (vis_index > self.treap.visibleLength()) return error.OutOfBounds;
         const anchor_slot = if (vis_index > 0) self.treap.visAt(vis_index - 1) else 0;
@@ -573,12 +617,13 @@ pub const Doc = struct {
         };
         @memcpy(op.deps[0..batch.frontier_len], batch.frontier[0..batch.frontier_len]);
         op.deps_len = batch.frontier_len;
-        try batch.ops.append(self.allocator, .{ .insert = op });
+        try self.batchAdd(batch, .{ .insert = op });
         batchAdvance(batch, op.id, op.rank, @intCast(text.len));
         return op;
     }
 
     fn pushVis(self: *Doc, batch: *Batch, kind: enum { hide, show }, targets: []const Target) !VisOp {
+        try self.batchEnsureFresh(batch);
         var op = VisOp{
             .id = .{ .replica = self.replica, .seq = batch.next_seq },
             .rank = batch.max_rank + 1,
@@ -590,7 +635,7 @@ pub const Doc = struct {
             .hide => .{ .hide = op },
             .show => .{ .show = op },
         };
-        try batch.ops.append(self.allocator, tagged);
+        try self.batchAdd(batch, tagged);
         batchAdvance(batch, op.id, op.rank, 1);
         return op;
     }
@@ -598,6 +643,7 @@ pub const Doc = struct {
     /// Add a hide to the batch, coalescing consecutive same-replica runs into
     /// targets. Does not advance on an out-of-bounds range or a short buffer.
     pub fn hide(self: *Doc, batch: *Batch, vis_index: u32, len: u32, targets_out: []Target) !VisOp {
+        try self.batchEnsureFresh(batch);
         if (len == 0) return error.EmptyHide;
         var n: usize = 0;
         var i: u32 = 0;
@@ -627,47 +673,58 @@ pub const Doc = struct {
     /// either way.
     pub fn commitBatch(self: *Doc, batch: *Batch) !u32 {
         defer self.abortBatch(batch);
-        if (batch.ops.items.len == 0) return 0;
-        const n = try self.apply(MultiOp.init(batch.ops.items));
+        try self.batchEnsureFresh(batch);
+        if (batch.count == 0) return 0;
+        const n = try self.apply(MultiOp.init(batch.ops()));
         self.next_seq = batch.next_seq;
         return n;
     }
 
     /// Discard a batch. Idempotent: a committed or empty batch is a no-op.
     pub fn abortBatch(self: *Doc, batch: *Batch) void {
-        batch.ops.deinit(self.allocator);
-        batch.ops = .empty;
+        batch.extra.deinit(self.allocator);
+        batch.extra = .empty;
+        batch.count = 0;
     }
 
     pub fn localInsert(self: *Doc, vis_index: u32, text: []const u16) !InsertOp {
-        var batch = self.beginBatch();
+        // One-op fast path: inline Batch slot, one applyOne, no MultiOp wrapper.
+        var batch: Batch = undefined;
+        self.beginBatch(&batch);
         defer self.abortBatch(&batch);
         const op = try self.insert(&batch, vis_index, text);
-        _ = try self.commitBatch(&batch);
+        _ = try self.applyOne(&batch.first);
+        self.next_seq = batch.next_seq;
         return op;
     }
 
     pub fn localHide(self: *Doc, vis_index: u32, len: u32, targets_out: []Target) !VisOp {
-        var batch = self.beginBatch();
+        var batch: Batch = undefined;
+        self.beginBatch(&batch);
         defer self.abortBatch(&batch);
         const op = try self.hide(&batch, vis_index, len, targets_out);
-        _ = try self.commitBatch(&batch);
+        _ = try self.applyOne(&batch.first);
+        self.next_seq = batch.next_seq;
         return op;
     }
 
     pub fn localHideTargets(self: *Doc, targets: []const Target) !VisOp {
-        var batch = self.beginBatch();
+        var batch: Batch = undefined;
+        self.beginBatch(&batch);
         defer self.abortBatch(&batch);
         const op = try self.pushVis(&batch, .hide, targets);
-        _ = try self.commitBatch(&batch);
+        _ = try self.applyOne(&batch.first);
+        self.next_seq = batch.next_seq;
         return op;
     }
 
     pub fn localShow(self: *Doc, targets: []const Target) !VisOp {
-        var batch = self.beginBatch();
+        var batch: Batch = undefined;
+        self.beginBatch(&batch);
         defer self.abortBatch(&batch);
         const op = try self.pushVis(&batch, .show, targets);
-        _ = try self.commitBatch(&batch);
+        _ = try self.applyOne(&batch.first);
+        self.next_seq = batch.next_seq;
         return op;
     }
 
@@ -1179,8 +1236,12 @@ pub const Doc = struct {
             const ix = try doc.ensureSeq(v.replica, v.seq);
             doc.recordRank(ix, v.seq, v.rank);
         }
+        // Include the frontier heads: a hide/show with the highest rank is not
+        // in snap.rank, and a too-low max_rank would seed a later local op with
+        // an already-used rank and flip an LWW tie.
         var max_rank: u32 = 0;
         for (snap.rank) |r| max_rank = @max(max_rank, r);
+        for (snap.version) |v| max_rank = @max(max_rank, v.rank);
         doc.max_rank = max_rank;
 
         doc.next_seq = if (snap.author == replica) snap.next_seq else 1;
@@ -2108,7 +2169,8 @@ test "a batch leaves the doc untouched; positions stay pre-edit until commit" {
     const applied_before = doc.appliedCount();
     const seq_before = doc.next_seq;
 
-    var batch = doc.beginBatch();
+    var batch: Doc.Batch = undefined;
+    doc.beginBatch(&batch);
     defer doc.abortBatch(&batch);
     var targets: [4]Target = undefined;
     const ins = try doc.insert(&batch, 1, &[_]u16{ 'X', 'Y' });
@@ -2138,7 +2200,8 @@ test "aborting a batch changes nothing; a failed mint does not advance" {
     _ = try doc.localInsert(0, &[_]u16{ 'a', 'b' });
 
     // Out-of-bounds hide errors and leaves the batch where it was.
-    var batch = doc.beginBatch();
+    var batch: Doc.Batch = undefined;
+    doc.beginBatch(&batch);
     defer doc.abortBatch(&batch);
     var targets: [4]Target = undefined;
     try std.testing.expectError(error.OutOfBounds, doc.hide(&batch, 1, 5, &targets));
@@ -2150,4 +2213,53 @@ test "aborting a batch changes nothing; a failed mint does not advance" {
     const after = try doc.localInsert(2, &[_]u16{'z'});
     try std.testing.expectEqual(ins.id.seq, after.id.seq);
     try expectRender(&doc, "abz");
+}
+
+test "a stale batch is refused instead of silently dropping the edit" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{'a'});
+
+    var batch: Doc.Batch = undefined;
+    doc.beginBatch(&batch);
+    defer doc.abortBatch(&batch);
+    // Something applies while the batch is open.
+    _ = try doc.localInsert(1, &[_]u16{'b'});
+    // Minting from the stale snapshot would reuse the clock.
+    try std.testing.expectError(error.StaleBatch, doc.insert(&batch, 2, &[_]u16{'c'}));
+    try std.testing.expectError(error.StaleBatch, doc.commitBatch(&batch));
+    try expectRender(&doc, "ab");
+}
+
+test "an empty batch commits zero events" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    var batch: Doc.Batch = undefined;
+    doc.beginBatch(&batch);
+    try std.testing.expectEqual(@as(u32, 0), try doc.commitBatch(&batch));
+    try std.testing.expectEqual(@as(u32, 0), doc.appliedCount());
+}
+
+test "snapshot restore takes max_rank from frontier heads too" {
+    // A hide/show head can outrank every text node; a too-low max_rank would
+    // seed the next local op with an already-used rank.
+    const a = std.testing.allocator;
+    var snap = Snapshot{
+        .allocator = a,
+        .author = 1,
+        .next_seq = 4,
+        .version = try a.dupe(Frontier, &[_]Frontier{.{ .replica = 9, .seq = 5, .rank = 50 }}),
+        .replica = try a.dupe(u16, &[_]u16{ 1, 1, 1 }),
+        .seq = try a.dupe(u32, &[_]u32{ 1, 2, 3 }),
+        .ch = try a.dupe(u16, &[_]u16{ 'a', 'b', 'c' }),
+        .rank = try a.dupe(u32, &[_]u32{ 1, 1, 1 }),
+        .vis = try a.dupe(u8, &[_]u8{ 1, 1, 1 }),
+    };
+    defer snap.deinit();
+
+    var restored = try Doc.fromSnapshot(a, &snap, 2);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(u32, 50), restored.max_rank);
+    const next = try restored.localInsert(3, &[_]u16{'d'});
+    try std.testing.expectEqual(@as(u32, 51), next.rank);
 }

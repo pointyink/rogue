@@ -174,12 +174,13 @@ export fn v3_out_len() u32 {
 /// Create the document. `cap` is the expected character count; the doc grows by
 /// doubling from there. 0 on success.
 export fn v3_init(replica: u16, cap: u32) i32 {
-    if (replica == 0) return E_INVALID;
+    // Tear down any open batch first, so an invalid call cannot orphan one.
     if (batch_on) {
         if (doc) |d| d.abortBatch(&batch);
     }
     batch_on = false;
     _ = batch_arena.reset(.retain_capacity);
+    if (replica == 0) return E_INVALID;
     if (doc) |d| {
         d.deinit();
         counting.allocator().destroy(d);
@@ -297,7 +298,7 @@ export fn v3_begin_batch() i32 {
     const d = doc orelse return E_STATE;
     if (batch_on) return E_STATE;
     _ = batch_arena.reset(.retain_capacity);
-    batch = d.beginBatch();
+    d.beginBatch(&batch);
     batch_on = true;
     return 0;
 }
@@ -319,7 +320,7 @@ export fn v3_commit_batch() i32 {
     if (!batch_on) return E_STATE;
     batch_on = false;
     defer _ = batch_arena.reset(.retain_capacity);
-    if (batch.ops.items.len == 0) {
+    if (batch.ops().len == 0) {
         d.abortBatch(&batch);
         out_len = 0;
         return 0;
@@ -328,7 +329,7 @@ export fn v3_commit_batch() i32 {
     // Encode before commit: commit consumes the batch.
     _ = arena.reset(.retain_capacity);
     var total: usize = 0;
-    for (batch.ops.items) |op| {
+    for (batch.ops()) |op| {
         const bytes = codec.encode(arena.allocator(), op) catch {
             d.abortBatch(&batch);
             return E_OOM;
@@ -385,8 +386,10 @@ fn emit(op: Op) i32 {
 }
 
 /// Insert `chars` UTF-16 code units (little-endian, at most `in_cap`) at
-/// visible index `at`. The op is applied locally; its encoded frame lands in
-/// `out_buf` and the return value is the frame length.
+/// visible index `at`. Inside a batch this only adds the op to the batch and
+/// returns 1 (nothing is applied, nothing lands in `out_buf`); outside a batch
+/// it applies immediately, writes the encoded frame to `out_buf`, and returns
+/// the frame length.
 export fn v3_insert(at: u32, chars: u32) i32 {
     const d = doc orelse return E_STATE;
     if (chars == 0 or @as(usize, chars) * 2 > in_cap) return E_INVALID;
@@ -404,8 +407,9 @@ export fn v3_insert(at: u32, chars: u32) i32 {
     return emit(.{ .insert = op });
 }
 
-/// Hide `len` visible characters starting at visible index `at`. The op is
-/// applied locally; its frame lands in `out_buf`.
+/// Hide `len` visible characters starting at visible index `at`. Inside a batch
+/// this only adds the op (returns 1); outside a batch it applies immediately
+/// and writes the frame to `out_buf`.
 export fn v3_hide(at: u32, len: u32) i32 {
     const d = doc orelse return E_STATE;
     if (len == 0) return E_INVALID;
@@ -422,8 +426,9 @@ export fn v3_hide(at: u32, len: u32) i32 {
 }
 
 /// Show targets listed in `in_buf`: u32 count, then `count` records of
-/// (u64 packed id, u32 len), little-endian. The op is applied locally; its
-/// frame lands in `out_buf`. This is the undo-as-edit primitive.
+/// (u64 packed id, u32 len), little-endian. Inside a batch this only adds the
+/// op (returns 1); outside a batch it applies immediately and writes the frame
+/// to `out_buf`. This is the compensating-op primitive.
 export fn v3_show(len: u32) i32 {
     const d = doc orelse return E_STATE;
     if (len < 4 or len > in_cap) return E_INVALID;
