@@ -1,22 +1,19 @@
 // @ts-check
 //
-// The v3 engine, spoken to through crdt/v3/wasm.zig. This is the layer the
-// editor shell talks to: a v2-shaped surface over a different engine, so the
-// DOM/validation/cursor half of `sync.js` does not have to know which CRDT is
-// underneath.
+// The v3 engine, behind the same surface `sync.js` uses for v2 (`src/v2/engine.js`),
+// so `createRogueNode({ createEngine })` can take either. One document is one
+// format — never mix engines within a doc.
 //
-// Boundary rules (same as v2, see src/sync.js):
-//   * bytes/text go into the module through `in_buf`, results come out of
-//     `out_buf`; nothing is allocated across the boundary;
-//   * a view into `memory.buffer` is only read in the same tick — any call that
-//     grows memory detaches it — so every read copies;
-//   * ids are packed u64 `(replica << 32) | seq`, exposed as BigInt; 0n = none.
+// Shell vocabulary, all the way down: ids are `"r:s"` strings (v3 packs them to
+// u64 BigInt at the ABI edge and back), local edits are a batch
+// (`beginBatch` → `writeTextAt` + `insert` / `hide` → `commitBatch`), and errors
+// come back as falsy/`null` plus `onError` instead of throwing — exactly what
+// the shell's branches expect.
 
 import wasmBase64 from './rogue.wasm.js'
+import { CrdtErrorKind } from '../crdt_error.js'
 
-/** @typedef {{ type: number, name: string }} EngineError */
-
-// Keep in sync with the `E_*` constants in crdt/v3/wasm.zig.
+// Keep in sync with `E_*` in crdt/v3/wasm.zig.
 const E_MISSING_DEP = -2
 const E_MISSING_ANCHOR = -3
 const E_MISSING_TARGET = -4
@@ -25,95 +22,71 @@ const E_STATE = -6
 const E_OVERFLOW = -7
 const E_UNKNOWN_ID = -8
 const E_INVALID_RANGE = -9
-const E_TOO_MANY_DEPS = -10
-const E_TOO_MANY_OPS = -11
-const E_SEQ_OUT_OF_RANGE = -12
-const E_BAD_UNWIND = -13
 
-const E_NAMES = new Map([
-  [-1, 'invalid'],
-  [E_MISSING_DEP, 'missing_dep'],
-  [E_MISSING_ANCHOR, 'missing_anchor'],
-  [E_MISSING_TARGET, 'missing_target'],
-  [E_OOM, 'out_of_memory'],
-  [E_STATE, 'bad_state'],
-  [E_OVERFLOW, 'overflow'],
-  [E_UNKNOWN_ID, 'unknown_id'],
-  [E_INVALID_RANGE, 'invalid_range'],
-  [E_TOO_MANY_DEPS, 'too_many_deps'],
-  [E_TOO_MANY_OPS, 'too_many_ops'],
-  [E_SEQ_OUT_OF_RANGE, 'seq_out_of_range'],
-  [E_BAD_UNWIND, 'bad_unwind'],
-])
-
-/** A parkable payload: a dependency has not arrived yet. */
 const PARKABLE = new Set([E_MISSING_DEP, E_MISSING_ANCHOR, E_MISSING_TARGET])
 
-/** @param {number} code */
+/**
+ * Map a v3 status code onto the shell's cross-language error contract
+ * (`CrdtErrorKind`): only `out_of_memory`, `unknown_id` and `out_of_bounds` get
+ * special handling in the shell, everything else is an "invalid" op.
+ * @param {number} code
+ * @returns {{ type: number, name: string } | null}
+ */
 function errorOf(code) {
-  return { type: code, name: E_NAMES.get(code) ?? 'unknown' }
+  if (code >= 0) return null
+  if (code === E_OOM) return { type: CrdtErrorKind.out_of_memory, name: 'out_of_memory' }
+  if (code === E_UNKNOWN_ID) return { type: CrdtErrorKind.unknown_id, name: 'unknown_id' }
+  if (code === E_INVALID_RANGE) return { type: CrdtErrorKind.out_of_bounds, name: 'out_of_bounds' }
+  if (code === E_OVERFLOW) return { type: CrdtErrorKind.render_overflow, name: 'render_overflow' }
+  return { type: CrdtErrorKind.parse_error, name: 'parse_error' }
 }
 
-/**
- * @param {number} value
- * @returns {bigint}
- */
-const big = (value) => BigInt(value)
+/** @param {{ replica: number, seq: number }} id */
+const formatId = (id) => `${id.replica}:${id.seq}`
 
 /**
- * @param {bigint} id
+ * @param {string} id
  * @returns {{ replica: number, seq: number } | null}
  */
-export function splitId(id) {
-  if (id === 0n) return null
-  return { replica: Number(id >> 32n), seq: Number(id & 0xffffffffn) }
+function parseId(id) {
+  if (typeof id !== 'string') return null
+  const colon = id.indexOf(':')
+  if (colon <= 0) return null
+  const replica = Number(id.slice(0, colon))
+  const seq = Number(id.slice(colon + 1))
+  if (!Number.isInteger(replica) || !Number.isInteger(seq)) return null
+  if (replica <= 0 || seq <= 0) return null
+  return { replica, seq }
+}
+
+/** @param {{ replica: number, seq: number }} id */
+const packId = (id) => (BigInt(id.replica) << 32n) | BigInt(id.seq)
+
+/**
+ * @param {bigint} packed
+ * @returns {{ replica: number, seq: number } | null}
+ */
+function unpackId(packed) {
+  if (packed === 0n) return null
+  return { replica: Number(packed >> 32n), seq: Number(packed & 0xffffffffn) }
 }
 
 /**
- * @param {number} replica
- * @param {number} seq
- * @returns {bigint}
- */
-export function packId(replica, seq) {
-  return (BigInt(replica) << 32n) | BigInt(seq >>> 0)
-}
-
-/**
- * @typedef {object} Engine
- * @property {number} replica
- * @property {(frames: Uint8Array) => { outcome: 'applied'|'park'|'drop', events: number, error?: EngineError }} apply
- * @property {(frames: Uint8Array) => number} merge v2 contract: 1 applied, 0 park, -1 drop
- * @property {(events: number) => number} unapplyEvents
- * @property {(units: number) => number} revertTail v2 contract, in payload units
- * @property {() => string} render
- * @property {(start: bigint, end: bigint) => string} renderRange
- * @property {() => number} visLen
- * @property {(ix: number) => bigint} idAt
- * @property {(id: bigint) => number | null} visIx
- * @property {(id: bigint) => bigint} prevVisId
- * @property {(id: bigint) => bigint} nextVisId
- * @property {(frames: Uint8Array) => { minIx: number, maxIx: number } | null} opBounds
- * @property {(at: number, text: string) => Uint8Array} insert
- * @property {(at: number, len: number) => Uint8Array} hide
- * @property {(targets: { id: bigint, len: number }[]) => Uint8Array} show
- * @property {() => number} usedBytes
- * @property {() => void} dispose
- */
-
-/**
- * Same options object as `createV2Engine` so `createRogueNode({ createEngine })`
- * can be handed either engine. Returns an initialized engine.
+ * Create and initialize a v3 engine. Same options object as `createV2Engine`.
  *
- * @param {{ replica: number, capacity?: number, wasmBase64?: string, onError?: (err: { type: number, name: string }) => void }} options
- * @returns {Promise<Engine>}
+ * @param {{
+ *   replica: number,
+ *   capacity?: number,
+ *   wasmBase64?: string,
+ *   onError?: (err: { type: number, name: string }) => void,
+ * }} options
  */
 export async function createEngine({
   replica,
-  capacity = 1 << 12,
+  capacity = 1 << 16,
   wasmBase64: wasm = wasmBase64,
   onError,
 }) {
-  void onError
   const bytes = Uint8Array.from(atob(wasm), (c) => c.charCodeAt(0))
   const { instance } = await WebAssembly.instantiate(bytes, {})
   const exp = /** @type {any} */ (instance.exports)
@@ -121,24 +94,36 @@ export async function createEngine({
 
   /** Fresh view: any call can grow (and therefore detach) the old one. */
   const u8 = () => new Uint8Array(exp.memory.buffer)
-
   const inPtr = exp.v3_in_ptr()
   const outPtr = exp.v3_out_ptr()
   const inCap = exp.v3_in_cap()
+  const outCap = exp.v3_out_cap()
 
   const init = exp.v3_init(replica, capacity)
-  if (init !== 0) throw new Error(`v3_init failed: ${E_NAMES.get(init) ?? init}`)
+  if (init !== 0) throw new Error(`v3_init failed (${errorOf(init)?.name ?? init})`)
 
-  /** @type {number[]} events applied by each payload, in apply order — what revertTail counts. */
+  /** events applied by each payload, in apply order — what revertTail counts. */
+  /** @type {number[]} */
   const units = []
+  /** events minted in the open batch. */
+  let batchEvents = 0
+  /** @type {{ type: number, name: string } | null} */
+  let lastError = null
 
-  /** @param {Uint8Array} frames */
-  function writeFrames(frames) {
-    if (frames.length > inCap) throw new Error(`payload too large: ${frames.length} > ${inCap}`)
-    u8().set(frames, inPtr)
+  /** @param {number} code @returns {false} */
+  function fail(code) {
+    lastError = errorOf(code)
+    if (lastError) onError?.(lastError)
+    return false
   }
 
-  /** @returns {Uint8Array} a copy of the output the last call produced. */
+  /** @param {Uint8Array} bytes */
+  function writeIn(bytes) {
+    if (bytes.length > inCap) throw new Error(`payload too large: ${bytes.length} > ${inCap}`)
+    u8().set(bytes, inPtr)
+  }
+
+  /** @returns {Uint8Array} a copy of the last output. */
   function readOut() {
     const len = exp.v3_out_len()
     return u8().slice(outPtr, outPtr + len)
@@ -149,142 +134,223 @@ export async function createEngine({
     return new TextDecoder('utf-16le').decode(u8().subarray(outPtr, outPtr + bytes))
   }
 
-  /** @type {Engine} */
-  const engine = {
-    replica,
-
-    apply(frames) {
-      writeFrames(frames)
-      const rc = exp.v3_apply(frames.length)
-      if (rc >= 0) {
-        units.push(rc)
-        return { outcome: /** @type {const} */ ('applied'), events: rc }
+  const crdt = {
+    /** @param {string} [startId] @param {string} [endId] @returns {string | null} */
+    render(startId, endId) {
+      const s = startId === undefined ? null : parseId(startId)
+      const e = endId === undefined ? null : parseId(endId)
+      const rc =
+        s && e ? exp.v3_render_range(packId(s), packId(e)) : exp.v3_render()
+      if (rc < 0) {
+        if (rc === E_UNKNOWN_ID || rc === E_INVALID_RANGE) return null
+        fail(rc)
+        return ''
       }
-      return {
-        outcome: PARKABLE.has(rc) ? /** @type {const} */ ('park') : /** @type {const} */ ('drop'),
-        events: 0,
-        error: errorOf(rc),
+      lastError = null
+      return readUtf16(rc)
+    },
+
+    /** No content-address history in v3 yet: callers fall back to a full render. */
+    renderAt() {
+      return null
+    },
+
+    addrOf() {
+      return null
+    },
+
+    /** @param {Uint8Array} payload @returns {{ minIx: number, maxIx: number } | null} */
+    visIxBounds(payload) {
+      writeIn(payload)
+      const rc = exp.v3_op_bounds(payload.length)
+      if (rc < 0) {
+        lastError = errorOf(rc)
+        return null
       }
+      const out = readOut()
+      const v = new DataView(out.buffer, out.byteOffset, 8)
+      return { minIx: v.getUint32(0, true), maxIx: v.getUint32(4, true) }
     },
 
-    merge(frames) {
-      const r = engine.apply(frames)
-      if (r.outcome === 'applied') return 1
-      return r.outcome === 'park' ? 0 : -1
+    /** @param {number} ix @returns {string | null} */
+    idAtVisIx(ix) {
+      const id = unpackId(exp.v3_id_at(ix))
+      return id ? formatId(id) : null
     },
 
-    unapplyEvents(events) {
-      const removed = exp.v3_unapply(events)
-      if (removed < 0) throw new Error(`v3_unapply(${events}) -> ${E_NAMES.get(removed) ?? removed}`)
-      // Drop the unit bookkeeping for the events we just unwound.
-      let left = removed
-      while (left > 0 && units.length > 0) {
-        const last = units[units.length - 1]
-        if (last <= left) {
-          left -= last
-          units.pop()
-        } else {
-          units[units.length - 1] = last - left
-          left = 0
-        }
-      }
-      return removed
+    /** @param {string} id @returns {number | null} */
+    visIxOf(id) {
+      const p = parseId(id)
+      if (!p) return null
+      const ix = exp.v3_vis_ix(packId(p))
+      return ix < 0 ? null : ix
     },
 
-    revertTail(count) {
-      if (count <= 0) return 0
-      if (count > units.length) throw new Error(`revertTail(${count}) with ${units.length} units`)
-      let events = 0
-      for (let i = units.length - count; i < units.length; i++) events += units[i]
-      // unapplyEvents owns the unit bookkeeping; popping here as well would
-      // drop a unit that was never unwound.
-      engine.unapplyEvents(events)
-      return count
+    /** @param {string} id @returns {string | null} */
+    nextVisId(id) {
+      const p = parseId(id)
+      if (!p) return null
+      const n = unpackId(exp.v3_next_vis(packId(p)))
+      return n ? formatId(n) : null
     },
 
-    render() {
-      const n = exp.v3_render()
-      if (n < 0) throw new Error(`v3_render -> ${E_NAMES.get(n) ?? n}`)
-      return readUtf16(n)
-    },
-
-    renderRange(start, end) {
-      const n = exp.v3_render_range(start, end)
-      if (n === E_UNKNOWN_ID || n === E_INVALID_RANGE) return ''
-      if (n < 0) throw new Error(`v3_render_range -> ${E_NAMES.get(n) ?? n}`)
-      return readUtf16(n)
+    /** @param {string} id @returns {string | null} */
+    prevVisId(id) {
+      const p = parseId(id)
+      if (!p) return null
+      const n = unpackId(exp.v3_prev_vis(packId(p)))
+      return n ? formatId(n) : null
     },
 
     visLen() {
       return exp.v3_vis_len()
     },
 
-    idAt(ix) {
-      return big(exp.v3_id_at(ix))
+    /** @param {Uint8Array} payload @returns {number} 1 applied, 0 park, -1 drop */
+    merge(payload) {
+      writeIn(payload)
+      const rc = exp.v3_apply(payload.length)
+      if (rc >= 0) {
+        lastError = null
+        units.push(rc)
+        return 1
+      }
+      if (PARKABLE.has(rc)) return 0
+      lastError = errorOf(rc)
+      return -1
     },
 
-    visIx(id) {
-      const ix = exp.v3_vis_ix(id)
-      return ix < 0 ? null : ix
+    /** @param {number} k @returns {number} payload units reverted */
+    revertTail(k) {
+      if (k <= 0) return 0
+      if (k > units.length) throw new Error(`revertTail(${k}) with ${units.length} units`)
+      let events = 0
+      for (let i = units.length - k; i < units.length; i++) events += units[i]
+      if (events > 0) {
+        const removed = exp.v3_unapply(events)
+        if (removed < 0) {
+          lastError = errorOf(removed)
+          throw new Error(`v3_unapply(${events}) failed`)
+        }
+      }
+      units.splice(units.length - k, k)
+      return k
     },
 
-    prevVisId(id) {
-      return big(exp.v3_prev_vis(id))
-    },
-
-    nextVisId(id) {
-      return big(exp.v3_next_vis(id))
-    },
-
-    opBounds(frames) {
-      writeFrames(frames)
-      if (exp.v3_op_bounds(frames.length) < 0) return null
-      const out = readOut()
-      const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
-      return { minIx: view.getUint32(0, true), maxIx: view.getUint32(4, true) }
-    },
-
-    insert(at, text) {
-      if (text.length * 2 > inCap) throw new Error(`text too large: ${text.length}`)
-      const view = new Uint16Array(exp.memory.buffer, inPtr, text.length)
-      for (let i = 0; i < text.length; i++) view[i] = text.charCodeAt(i)
-      const n = exp.v3_insert(at, text.length)
-      if (n < 0) throw new Error(`v3_insert -> ${E_NAMES.get(n) ?? n}`)
-      units.push(1)
-      return readOut()
-    },
-
-    hide(at, len) {
-      const n = exp.v3_hide(at, len)
-      if (n < 0) throw new Error(`v3_hide -> ${E_NAMES.get(n) ?? n}`)
-      units.push(1)
-      return readOut()
-    },
-
-    show(targets) {
-      const bytesLen = 4 + targets.length * 12
-      if (bytesLen > inCap) throw new Error('too many show targets')
-      const scratch = u8()
-      const dv = new DataView(scratch.buffer, inPtr, bytesLen)
-      dv.setUint32(0, targets.length, true)
-      targets.forEach((t, i) => {
-        dv.setBigUint64(4 + i * 12, t.id, true)
-        dv.setUint32(12 + i * 12, t.len, true)
-      })
-      const n = exp.v3_show(bytesLen)
-      if (n < 0) throw new Error(`v3_show -> ${E_NAMES.get(n) ?? n}`)
-      units.push(1)
-      return readOut()
-    },
-
-    usedBytes() {
-      return exp.v3_used_bytes()
-    },
-
-    dispose() {
-      exp.v3_deinit()
+    /** @param {{ startCrdtId: (string|null), endCrdtId: (string|null) }} region */
+    contentRange(region) {
+      const startId = region.startCrdtId
+        ? crdt.nextVisId(region.startCrdtId)
+        : crdt.idAtVisIx(0)
+      const endId = region.endCrdtId
+        ? crdt.prevVisId(region.endCrdtId)
+        : crdt.idAtVisIx(crdt.visLen() - 1)
+      if (!startId || !endId) return null
+      const sp = crdt.visIxOf(startId)
+      const ep = crdt.visIxOf(endId)
+      if (sp === null || ep === null || sp > ep) return null
+      return { startId, endId }
     },
   }
 
-  return engine
+  return {
+    ...crdt,
+    idAt: crdt.idAtVisIx,
+    visIx: crdt.visIxOf,
+    prevVis: crdt.prevVisId,
+    nextVis: crdt.nextVisId,
+
+    renderText() {
+      const rc = exp.v3_render()
+      if (rc < 0) return ''
+      return readUtf16(rc)
+    },
+
+    // ── batch local edit ────────────────────────────────────────────────────
+    beginBatch() {
+      batchEvents = 0
+      if (exp.v3_begin_batch() !== 0) throw new Error('v3_begin_batch failed')
+    },
+
+    /** @param {number} byteOffset @param {string} text @returns {number} bytes */
+    writeTextAt(byteOffset, text) {
+      if (byteOffset + text.length * 2 > inCap) throw new Error('batch text too large')
+      const view = new Uint16Array(exp.memory.buffer, inPtr + byteOffset, text.length)
+      for (let i = 0; i < text.length; i++) view[i] = text.charCodeAt(i)
+      return text.length * 2
+    },
+
+    /** @param {number} pos @param {number} bufOff @param {number} byteLen */
+    insert(pos, bufOff, byteLen) {
+      // v3_insert reads its text from in_buf[0..]; the shell writes several
+      // runs into in_buf at increasing offsets, one writeTextAt+insert pair at
+      // a time, so move this run down before minting it.
+      if (bufOff > 0) u8().copyWithin(inPtr, inPtr + bufOff, inPtr + bufOff + byteLen)
+      const rc = exp.v3_insert(pos, byteLen / 2)
+      if (rc < 0) return fail(rc)
+      batchEvents += 1
+      return true
+    },
+
+    /** @param {number} pos @param {number} len */
+    hide(pos, len) {
+      const rc = exp.v3_hide(pos, len)
+      if (rc < 0) return fail(rc)
+      batchEvents += 1
+      return true
+    },
+
+    /** @returns {Uint8Array | -1 | 0} */
+    commitBatch() {
+      const rc = exp.v3_commit_batch()
+      if (rc === 0) return 0
+      if (rc < 0) {
+        lastError = errorOf(rc)
+        batchEvents = 0
+        return -1
+      }
+      const payload = readOut()
+      units.push(batchEvents)
+      batchEvents = 0
+      lastError = null
+      return payload
+    },
+
+    // ── lifecycle and the rest of the shell's calls ─────────────────────────
+    readCrdtError() {
+      return lastError
+    },
+    setDebugLogging() {
+      // v3 has no debug log to gate.
+    },
+    setAuthor() {
+      // The replica id is fixed at init; a shared server replica multiplexing
+      // authors needs a dedicated v3 path (one doc per author, or an ABI call).
+      throw new Error('v3 engine: setAuthor is not supported (replica is fixed at init)')
+    },
+    /** @param {number} nodes */
+    reserve(nodes) {
+      exp.v3_reserve(nodes)
+    },
+    usedBytes() {
+      return exp.v3_used_bytes()
+    },
+    deinit() {
+      exp.v3_deinit()
+    },
+    dispose() {
+      exp.v3_deinit()
+    },
+
+    // Undo/redo as a cursor over the event graph is the next slice; null means
+    // "nothing to undo" rather than silently doing something wrong.
+    undo() {
+      return null
+    },
+    redo() {
+      return null
+    },
+  }
 }
+
+export { formatId, parseId, packId, unpackId }

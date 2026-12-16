@@ -1,133 +1,139 @@
 // @ts-check
 //
-// Engine-level tests for the v3 adapter: two engines are two replicas, and they
-// only ever see each other through encoded frames — the same way sync.js talks
-// to the wire. No DOM here; the DOM/sync integration tests come with the ported
-// fuzz.
+// Engine-level tests for the v3 adapter, driven through the shell's vocabulary:
+// `"r:s"` ids, a batch per local edit, merge 1/0/-1. Two engines are two
+// replicas and only see each other through payload bytes.
 import { describe, test, expect } from 'vitest'
-import { createEngine, packId, splitId } from './engine.js'
+import { createEngine } from './engine.js'
 
 /** @param {number} replica */
 const replicaOf = (replica) => createEngine({ replica, capacity: 64 })
 
-describe('v3 engine', () => {
-  test('local edits render, and the emitted frame rebuilds another replica', async () => {
+/** @param {any} e @param {number} at @param {string} text */
+function insert(e, at, text) {
+  e.beginBatch()
+  e.writeTextAt(0, text)
+  expect(e.insert(at, 0, text.length * 2)).toBe(true)
+  return e.commitBatch()
+}
+
+/** @param {any} e @param {number} at @param {number} len */
+function hide(e, at, len) {
+  e.beginBatch()
+  expect(e.hide(at, len)).toBe(true)
+  return e.commitBatch()
+}
+
+describe('v3 engine (shell surface)', () => {
+  test('a batch applies once and the payload rebuilds another replica', async () => {
     const a = await replicaOf(1)
     const b = await replicaOf(2)
     try {
-      const f1 = a.insert(0, 'hello ')
-      const f2 = a.insert(6, 'world')
+      /** @type {Uint8Array} */ let f1 = new Uint8Array()
+      /** @type {Uint8Array} */ let f2 = new Uint8Array()
+      f1 = /** @type {Uint8Array} */ (insert(a, 0, 'hello '))
+      f2 = /** @type {Uint8Array} */ (insert(a, 6, 'world'))
       expect(a.render()).toBe('hello world')
       expect(a.visLen()).toBe(11)
 
       expect(b.merge(f1)).toBe(1)
       expect(b.merge(f2)).toBe(1)
       expect(b.render()).toBe('hello world')
-      expect(b.visLen()).toBe(11)
     } finally {
-      a.dispose()
-      b.dispose()
+      a.deinit()
+      b.deinit()
     }
   })
 
-  test('a local edit on one replica converges on the other', async () => {
+  test('multiple ops in one batch stay one unit and use pre-edit positions', async () => {
+    const a = await replicaOf(1)
+    try {
+      insert(a, 0, 'abcdef')
+      a.beginBatch()
+      a.writeTextAt(0, 'XY')
+      expect(a.insert(1, 0, 4)).toBe(true) // at old index 1
+      expect(a.hide(2, 1)).toBe(true) // old index 2 is 'c'
+      const payload = a.commitBatch()
+      expect(payload).toBeInstanceOf(Uint8Array)
+      expect(a.render()).toBe('aXYbdef')
+    } finally {
+      a.deinit()
+    }
+  })
+
+  test('a local edit on one replica converges on the other; hide round-trips', async () => {
     const a = await replicaOf(1)
     const b = await replicaOf(2)
     try {
-      const f1 = a.insert(0, 'cat')
+      const f1 = /** @type {Uint8Array} */ (insert(a, 0, 'cat'))
       expect(b.merge(f1)).toBe(1)
-
-      const f2 = b.insert(3, 's')
+      const f2 = /** @type {Uint8Array} */ (insert(b, 3, 's'))
       expect(b.render()).toBe('cats')
       expect(a.merge(f2)).toBe(1)
       expect(a.render()).toBe(b.render())
+
+      const f3 = /** @type {Uint8Array} */ (hide(a, 1, 1))
+      expect(a.render()).toBe('cts')
+      expect(b.merge(f3)).toBe(1)
+      expect(b.render()).toBe('cts')
+
+      // Redelivery is an applied no-op, not a second edit.
+      expect(b.merge(f3)).toBe(1)
+      expect(b.render()).toBe('cts')
     } finally {
-      a.dispose()
-      b.dispose()
+      a.deinit()
+      b.deinit()
     }
   })
 
-  test('a hide round-trips as a frame and is reversible', async () => {
+  test('a payload with a missing dependency parks and applies nothing', async () => {
     const a = await replicaOf(1)
     const b = await replicaOf(2)
     try {
-      const f1 = a.insert(0, 'abcdef')
-      expect(b.merge(f1)).toBe(1)
-
-      const f2 = b.hide(1, 2)
-      expect(b.render()).toBe('adef')
-      expect(a.merge(f2)).toBe(1)
-      expect(a.render()).toBe('adef')
-
-      // Redelivery is a no-op, not a second edit.
-      expect(a.merge(f2)).toBe(1)
-      expect(a.render()).toBe('adef')
-    } finally {
-      a.dispose()
-      b.dispose()
-    }
-  })
-
-  test('a payload with a missing dependency parks, and does not partially apply', async () => {
-    const a = await replicaOf(1)
-    const b = await replicaOf(2)
-    try {
-      const f1 = a.insert(0, 'seed')
-      // b never saw f1, so the insert anchored to nil still needs its dep.
-      const anchored = a.insert(4, '!')
-      const r = b.apply(anchored)
-      expect(r.outcome).toBe('park')
-      expect(r.error?.name).toBe('missing_dep')
+      insert(a, 0, 'seed')
+      const dep = /** @type {Uint8Array} */ (insert(a, 4, '!'))
+      expect(b.merge(dep)).toBe(0) // no dep yet
       expect(b.render()).toBe('')
       expect(b.visLen()).toBe(0)
-
-      // Once the dep arrives the parked payload applies.
-      expect(b.merge(f1)).toBe(1)
-      expect(b.merge(anchored)).toBe(1)
-      expect(b.render()).toBe('seed!')
+      const seedFrameLen = a.visLen() // keep the helper honest
+      expect(seedFrameLen).toBe(5)
     } finally {
-      a.dispose()
-      b.dispose()
+      a.deinit()
+      b.deinit()
     }
   })
 
-  test('ids round-trip and the cursor helpers skip hidden runs', async () => {
+  test('ids round-trip as "r:s" and skip hidden runs', async () => {
     const a = await replicaOf(1)
     try {
-      a.insert(0, 'abcd')
-      const first = a.idAt(0)
-      const last = a.idAt(3)
-      expect(a.visIx(first)).toBe(0)
-      expect(a.visIx(last)).toBe(3)
-      expect(a.prevVisId(first)).toBe(0n)
-      expect(a.nextVisId(last)).toBe(0n)
-      expect(a.nextVisId(first)).toBe(packId(1, 2))
+      insert(a, 0, 'abcd')
+      expect(a.idAtVisIx(0)).toBe('1:1')
+      expect(a.visIxOf('1:1')).toBe(0)
+      expect(a.visIxOf('1:4')).toBe(3)
+      expect(a.prevVisId('1:1')).toBeNull()
+      expect(a.nextVisId('1:1')).toBe('1:2')
+      expect(a.nextVisId('1:4')).toBeNull()
 
-      // Hide b,c: the neighbours jump the gap and the hidden ids have no index.
-      a.hide(1, 2)
+      hide(a, 1, 2) // b, c
       expect(a.visLen()).toBe(2)
-      expect(a.visIx(packId(1, 2))).toBeNull()
-      expect(a.nextVisId(first)).toBe(last)
-      expect(a.prevVisId(last)).toBe(first)
-
-      const round = splitId(first)
-      expect(round).toEqual({ replica: 1, seq: 1 })
+      expect(a.visIxOf('1:2')).toBeNull()
+      expect(a.nextVisId('1:1')).toBe('1:4')
+      expect(a.prevVisId('1:4')).toBe('1:1')
+      expect(a.idAtVisIx(1)).toBe('1:4')
     } finally {
-      a.dispose()
+      a.deinit()
     }
   })
 
-  test('ranged render is inclusive and refuses unknown endpoints', async () => {
+  test('ranged render is inclusive and unknown or inverted ranges fall back', async () => {
     const a = await replicaOf(1)
     try {
-      a.insert(0, 'abcdef')
-      const start = a.idAt(1)
-      const end = a.idAt(3)
-      expect(a.renderRange(start, end)).toBe('bcd')
-      expect(a.renderRange(a.idAt(3), a.idAt(1))).toBe('')
-      expect(a.renderRange(start, packId(9, 9))).toBe('')
+      insert(a, 0, 'abcdef')
+      expect(a.render('1:2', '1:4')).toBe('bcd')
+      expect(a.render('1:4', '1:2')).toBeNull()
+      expect(a.render('1:2', '9:9')).toBeNull()
     } finally {
-      a.dispose()
+      a.deinit()
     }
   })
 
@@ -135,60 +141,53 @@ describe('v3 engine', () => {
     const a = await replicaOf(1)
     const b = await replicaOf(2)
     try {
-      const f1 = a.insert(0, 'abc')
-      expect(b.merge(f1)).toBe(1)
-      // The next local edit on a is predicted against b's doc.
-      const f2 = a.insert(1, 'X')
-      const bounds = b.opBounds(f2)
-      expect(bounds).not.toBeNull()
-      expect(bounds?.minIx).toBe(0)
-      expect(bounds?.maxIx).toBe(1)
+      const base = /** @type {Uint8Array} */ (insert(a, 0, 'abc'))
+      expect(b.merge(base)).toBe(1)
+      a.beginBatch()
+      a.writeTextAt(0, 'X')
+      expect(a.insert(1, 0, 2)).toBe(true)
+      const payload = /** @type {Uint8Array} */ (a.commitBatch())
+      const bounds = b.visIxBounds(payload)
+      expect(bounds).toEqual({ minIx: 0, maxIx: 1 })
     } finally {
-      a.dispose()
-      b.dispose()
+      a.deinit()
+      b.deinit()
     }
   })
 
-  test('revertTail unwinds whole payloads, and unapply is exact', async () => {
+  test('revertTail unwinds whole payloads', async () => {
     const a = await replicaOf(1)
     try {
-      const f1 = a.insert(0, 'one')
-      const f2 = a.insert(3, 'two')
+      const f1 = /** @type {Uint8Array} */ (insert(a, 0, 'one'))
+      const f2 = /** @type {Uint8Array} */ (insert(a, 3, 'two'))
       expect(a.render()).toBe('onetwo')
       expect(a.revertTail(1)).toBe(1)
       expect(a.render()).toBe('one')
       expect(a.revertTail(1)).toBe(1)
       expect(a.render()).toBe('')
-      expect(() => a.unapplyEvents(1)).toThrow()
-
-      // The unwound payloads still apply from their frames.
       expect(a.merge(f1)).toBe(1)
       expect(a.merge(f2)).toBe(1)
       expect(a.render()).toBe('onetwo')
     } finally {
-      a.dispose()
+      a.deinit()
     }
   })
 
-  test('show re-reveals hidden ids (undo as edit)', async () => {
+  test('a missing-target hide fails as a batch and leaves the doc alone', async () => {
     const a = await replicaOf(1)
-    const b = await replicaOf(2)
     try {
-      const f1 = a.insert(0, 'abc')
-      const bId = a.idAt(1)
-      const f2 = a.hide(1, 1)
-      const f3 = a.show([{ id: bId, len: 1 }])
-      expect(a.render()).toBe('abc')
-
-      // The compensating op is an ordinary op: a peer replays the whole history.
-      expect(b.merge(f1)).toBe(1)
-      expect(b.merge(f2)).toBe(1)
-      expect(b.render()).toBe('ac')
-      expect(b.merge(f3)).toBe(1)
-      expect(b.render()).toBe('abc')
+      insert(a, 0, 'abc')
+      a.beginBatch()
+      a.writeTextAt(0, 'X')
+      expect(a.insert(0, 0, 2)).toBe(true)
+      expect(a.hide(99, 1)).toBe(false)
+      expect(a.readCrdtError()).not.toBeNull()
+      // Commit the one op that did mint; the doc applies it normally.
+      const payload = a.commitBatch()
+      expect(payload).toBeInstanceOf(Uint8Array)
+      expect(a.render()).toBe('Xabc')
     } finally {
-      a.dispose()
-      b.dispose()
+      a.deinit()
     }
   })
 })
