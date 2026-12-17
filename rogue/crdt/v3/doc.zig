@@ -210,6 +210,10 @@ pub const Doc = struct {
     /// Applied events in application order, with the undo data `unapply`
     /// needs. The clock is deliberately not rewound.
     applied_log: std.ArrayListUnmanaged(Applied),
+    /// End index in `applied_log` of each applied unit (one `apply(MultiOp)`
+    /// call = one unit, i.e. one wire payload / one user edit). Undo reverts a
+    /// whole unit, like a v2 group.
+    unit_ends: std.ArrayListUnmanaged(u32) = .empty,
     /// Stack of frontier heads removed by the applied ops, in application order.
     /// Each applied record names a suffix of this (`removed_len`).
     removed_pool: std.ArrayListUnmanaged(EventId),
@@ -288,6 +292,7 @@ pub const Doc = struct {
             }
         }
         self.applied_log.deinit(a);
+        self.unit_ends.deinit(a);
         self.removed_pool.deinit(a);
     }
 
@@ -689,13 +694,22 @@ pub const Doc = struct {
         batch.count = 0;
     }
 
+    /// Apply one op as its own unit (the local-edit fast path): reserves the
+    /// unit boundary before mutating, records it only if the op applied.
+    fn applyUnit(self: *Doc, op: *const Op) !bool {
+        try self.unit_ends.ensureUnusedCapacity(self.allocator, 1);
+        const did = try self.applyOne(op);
+        if (did) self.unit_ends.appendAssumeCapacity(@intCast(self.applied_log.items.len));
+        return did;
+    }
+
     pub fn localInsert(self: *Doc, vis_index: u32, text: []const u16) !InsertOp {
         // One-op fast path: inline Batch slot, one applyOne, no MultiOp wrapper.
         var batch: Batch = undefined;
         self.beginBatch(&batch);
         defer self.abortBatch(&batch);
         const op = try self.insert(&batch, vis_index, text);
-        _ = try self.applyOne(&batch.first);
+        _ = try self.applyUnit(&batch.first);
         self.next_seq = batch.next_seq;
         return op;
     }
@@ -705,7 +719,7 @@ pub const Doc = struct {
         self.beginBatch(&batch);
         defer self.abortBatch(&batch);
         const op = try self.hide(&batch, vis_index, len, targets_out);
-        _ = try self.applyOne(&batch.first);
+        _ = try self.applyUnit(&batch.first);
         self.next_seq = batch.next_seq;
         return op;
     }
@@ -715,7 +729,7 @@ pub const Doc = struct {
         self.beginBatch(&batch);
         defer self.abortBatch(&batch);
         const op = try self.pushVis(&batch, .hide, targets);
-        _ = try self.applyOne(&batch.first);
+        _ = try self.applyUnit(&batch.first);
         self.next_seq = batch.next_seq;
         return op;
     }
@@ -725,7 +739,7 @@ pub const Doc = struct {
         self.beginBatch(&batch);
         defer self.abortBatch(&batch);
         const op = try self.pushVis(&batch, .show, targets);
-        _ = try self.applyOne(&batch.first);
+        _ = try self.applyUnit(&batch.first);
         self.next_seq = batch.next_seq;
         return op;
     }
@@ -738,6 +752,7 @@ pub const Doc = struct {
     /// already-applied op in the batch is skipped, not counted — and on any
     /// error the document is restored exactly, so a payload is all-or-nothing.
     pub fn apply(self: *Doc, multi: MultiOp) !u32 {
+        try self.unit_ends.ensureUnusedCapacity(self.allocator, 1);
         // A payload lands atomically, so both ends applied means the whole unit
         // did. The tail check is required, not paranoid: `unapply(n)` is
         // event-granular, so a caller can leave a payload half-applied, and then
@@ -752,6 +767,7 @@ pub const Doc = struct {
             };
             if (did) applied += 1;
         }
+        if (applied > 0) self.unit_ends.appendAssumeCapacity(@intCast(self.applied_log.items.len));
         return applied;
     }
 
@@ -946,6 +962,11 @@ pub const Doc = struct {
             // leave the log describing a document it no longer describes.
             self.applied_log.items.len = i;
         }
+        while (self.unit_ends.items.len > 0 and
+            self.unit_ends.items[self.unit_ends.items.len - 1] > self.applied_log.items.len)
+        {
+            _ = self.unit_ends.pop();
+        }
         return removed;
     }
 
@@ -1000,17 +1021,22 @@ pub const Doc = struct {
     // ── undo / redo cursor ───────────────────────────────────────────────────
 
     pub const Step = struct {
-        op: Op,
-        /// Next cursor: undo = the undone op's id; redo = the next self-op after
-        /// the redone one (null at the end of the log).
+        /// Compensating ops (one per op of the undone/redone unit), in order,
+        /// minted with fresh ids/ranks but NOT applied — the shell merges the
+        /// emitted payload through its normal apply path.
+        ops: []Op,
+        /// Owned target buffer backing the vis ops' `targets` slices.
+        targets: []Target,
+        /// Next cursor: undo = the lowest-order op of the undone unit; redo =
+        /// the lowest-order op of the next unit after the redone one.
         cursor: ?EventId = null,
-        /// Owned target buffer backing `op` when it is a vis op.
-        targets: ?[]Target = null,
     };
 
     pub fn freeStep(self: *Doc, step: *Step) void {
-        if (step.targets) |t| self.allocator.free(t);
-        step.targets = null;
+        if (step.ops.len > 0) self.allocator.free(step.ops);
+        if (step.targets.len > 0) self.allocator.free(step.targets);
+        step.ops = &.{};
+        step.targets = &.{};
     }
 
     fn recordId(rec: Applied) EventId {
@@ -1055,25 +1081,77 @@ pub const Doc = struct {
         return buf[0..m];
     }
 
-    /// Apply a compensating hide/show as a fresh local op (applied as an edit,
-    /// so it can be broadcast). Returns the applied op.
-    fn emitVisCompensation(self: *Doc, visible: u8, targets: []const Target) !Op {
+    /// Index range [start, end) of the applied unit containing record `idx`.
+    fn unitRange(self: *const Doc, idx: usize) struct { start: usize, end: usize } {
+        var end: usize = self.applied_log.items.len;
+        for (self.unit_ends.items) |e| {
+            if (e > idx) {
+                end = e;
+                break;
+            }
+        }
+        var start: usize = 0;
+        for (self.unit_ends.items) |e| {
+            if (e <= idx) start = e else break;
+        }
+        return .{ .start = start, .end = end };
+    }
+
+    fn lowestInRange(self: *Doc, start: usize, end: usize) EventId {
+        var best = recordId(self.applied_log.items[start]);
+        for (self.applied_log.items[start + 1 .. end]) |r| {
+            const id = recordId(r);
+            if (self.orderAfter(best, id)) best = id;
+        }
+        return best;
+    }
+
+    /// Build the compensating ops for the applied range [start, end): undo
+    /// inverts each op (insert -> hide, hide -> show, show -> hide); redo
+    /// re-applies it forward (insert -> show, hide -> hide, show -> show).
+    /// Minted in one Batch without applying; the id/rank clock is reserved.
+    fn mintStep(self: *Doc, start: usize, end: usize, comptime redo: bool) !Step {
+        const count = end - start;
+        var total_targets: usize = 0;
+        for (self.applied_log.items[start..end]) |rec| {
+            total_targets += switch (rec) {
+                .insert => 1,
+                .vis => |r| r.undo.len,
+            };
+        }
+        const ops = try self.allocator.alloc(Op, count);
+        errdefer self.allocator.free(ops);
+        const targets_buf = try self.allocator.alloc(Target, total_targets);
+        errdefer self.allocator.free(targets_buf);
+
         var batch: Batch = undefined;
         self.beginBatch(&batch);
         defer self.abortBatch(&batch);
-        var op = VisOp{
-            .id = .{ .replica = self.replica, .seq = batch.next_seq },
-            .rank = batch.max_rank + 1,
-            .targets = targets,
-        };
-        @memcpy(op.deps[0..batch.frontier_len], batch.frontier[0..batch.frontier_len]);
-        op.deps_len = batch.frontier_len;
-        const tagged: Op = if (visible == 0) .{ .hide = op } else .{ .show = op };
-        try self.batchAdd(&batch, tagged);
-        batchAdvance(&batch, op.id, op.rank, 1);
-        _ = try self.applyOne(&batch.first);
+        var ti: usize = 0;
+        for (self.applied_log.items[start..end], 0..) |rec, k| {
+            var visible: u8 = 0;
+            var tslice: []const Target = undefined;
+            switch (rec) {
+                .insert => |r| {
+                    targets_buf[ti] = .{ .id = r.id, .len = r.text_len };
+                    tslice = targets_buf[ti .. ti + 1];
+                    ti += 1;
+                    visible = if (redo) 1 else 0;
+                },
+                .vis => |r| {
+                    if (r.undo.len == 0) return error.InvalidOp;
+                    const raw = targets_buf[ti .. ti + r.undo.len];
+                    tslice = self.targetsFromSlots(r.undo, raw);
+                    ti += r.undo.len;
+                    visible = if (redo) r.visible else (if (r.visible == 0) @as(u8, 1) else 0);
+                },
+            }
+            const vis = try self.pushVis(&batch, if (visible == 0) .hide else .show, tslice);
+            ops[k] = if (visible == 0) .{ .hide = vis } else .{ .show = vis };
+        }
         self.next_seq = batch.next_seq;
-        return batch.first;
+        self.max_rank = @max(self.max_rank, batch.max_rank);
+        return .{ .ops = ops, .targets = targets_buf, .cursor = null };
     }
 
     fn findRecordIndex(self: *const Doc, id: EventId) ?usize {
@@ -1083,10 +1161,10 @@ pub const Doc = struct {
         return null;
     }
 
-    /// Undo the greatest applied op authored by this replica below `cursor` (the
-    /// top of the log when `cursor` is null), as a new compensating op. Returns
-    /// null when there is nothing below the cursor; an unknown cursor (not an
-    /// applied event in this doc's log) errors — same rule as redo.
+    /// Undo the newest unit authored by this replica below `cursor` (top when
+    /// null): the whole payload's ops are inverted into one compensating
+    /// batch, emitted but not applied. null when there is nothing below;
+    /// an unknown cursor errors — same rule as redo.
     pub fn undoOp(self: *Doc, cursor: ?EventId) !?Step {
         if (cursor) |c| {
             if (self.appliedRank(c) == null or self.findRecordIndex(c) == null) return error.UnknownId;
@@ -1101,76 +1179,35 @@ pub const Doc = struct {
             if (best == null or self.orderAfter(id, recordId(self.applied_log.items[best.?]))) best = i;
         }
         const idx = best orelse return null;
-        const rec = self.applied_log.items[idx];
-        const undone = recordId(rec);
-
-        switch (rec) {
-            .insert => |r| {
-                const buf = try self.allocator.alloc(Target, 1);
-                errdefer self.allocator.free(buf);
-                buf[0] = .{ .id = r.id, .len = r.text_len };
-                return .{
-                    .op = try self.emitVisCompensation(0, buf),
-                    .cursor = undone,
-                    .targets = buf,
-                };
-            },
-            .vis => |r| {
-                if (r.undo.len == 0) return error.InvalidOp;
-                const buf = try self.allocator.alloc(Target, r.undo.len);
-                errdefer self.allocator.free(buf);
-                const targets = self.targetsFromSlots(r.undo, buf);
-                const inverse: u8 = if (r.visible == 0) 1 else 0;
-                return .{
-                    .op = try self.emitVisCompensation(inverse, targets),
-                    .cursor = undone,
-                    .targets = buf,
-                };
-            },
-        }
+        const range = self.unitRange(idx);
+        var step = try self.mintStep(range.start, range.end, false);
+        step.cursor = self.lowestInRange(range.start, range.end);
+        return step;
     }
 
-    /// Re-apply `cursor`'s op forward as a fresh op. Returns null when cursor
-    /// is null; an unknown cursor errors. The next cursor is the next self-op
-    /// after `cursor` in order (null at the end).
+    /// Redo the unit containing `cursor` (re-applied forward as fresh ops).
+    /// null when cursor is null; an unknown cursor errors. Next cursor is the
+    /// lowest-order op of the next unit after this one.
     pub fn redoOp(self: *Doc, cursor: ?EventId) !?Step {
         const c = cursor orelse return null;
         const idx = self.findRecordIndex(c) orelse return error.UnknownId;
-        const rec = self.applied_log.items[idx];
+        const range = self.unitRange(idx);
+        var step = try self.mintStep(range.start, range.end, true);
 
-        var step: Step = undefined;
-        switch (rec) {
-            .insert => |r| {
-                const buf = try self.allocator.alloc(Target, 1);
-                errdefer self.allocator.free(buf);
-                buf[0] = .{ .id = r.id, .len = r.text_len };
-                step = .{
-                    .op = try self.emitVisCompensation(1, buf),
-                    .cursor = null,
-                    .targets = buf,
-                };
-            },
-            .vis => |r| {
-                if (r.undo.len == 0) return error.InvalidOp;
-                const buf = try self.allocator.alloc(Target, r.undo.len);
-                errdefer self.allocator.free(buf);
-                const targets = self.targetsFromSlots(r.undo, buf);
-                step = .{
-                    .op = try self.emitVisCompensation(r.visible, targets),
-                    .cursor = null,
-                    .targets = buf,
-                };
-            },
-        }
-
-        var next: ?EventId = null;
+        // Next unit: contains the least self-op strictly after `c`.
+        var next_op: ?EventId = null;
         for (self.applied_log.items) |r2| {
             const id = recordId(r2);
             if (id.replica != self.replica) continue;
             if (!self.orderAfter(id, c)) continue;
-            if (next == null or self.orderAfter(next.?, id)) next = id;
+            if (next_op == null or self.orderAfter(next_op.?, id)) next_op = id;
         }
-        step.cursor = next;
+        if (next_op) |no| {
+            const nr = self.unitRange(self.findRecordIndex(no).?);
+            step.cursor = self.lowestInRange(nr.start, nr.end);
+        } else {
+            step.cursor = null;
+        }
         return step;
     }
 
@@ -1301,16 +1338,16 @@ pub const Doc = struct {
                     const s0 = self.slotOf(t.id.replica, t.id.seq);
                     const s1 = self.slotOf(t.id.replica, @intCast(end_seq));
                     if (s0 == 0 or s1 == 0) return error.MissingTarget;
-                    const lo = self.floorVisibleSlot(s0);
+                    // Bracket the run with its visible neighbours (v2's
+                    // hideIndex/showIndex): the region the DOM re-render swaps is
+                    // never emptied by the hide, which keeps the DOM rope from
+                    // splitting on an empty region.
+                    const lo = self.prevVisibleSlot(self.floorVisibleSlot(s0));
                     const m0: u32 = if (lo == 0) 0 else (self.treap.visIndexOf(lo) orelse 0);
+                    const nxt = self.nextVisibleSlot(s1);
                     var m1: u32 = vis_len - 1;
-                    if (self.treap.visIndexOf(s1)) |ix| {
-                        m1 = ix;
-                    } else {
-                        const n = self.nextVisibleSlot(s1);
-                        if (n != 0) {
-                            if (self.treap.visIndexOf(n)) |ix| m1 = ix;
-                        }
+                    if (nxt != 0) {
+                        if (self.treap.visIndexOf(nxt)) |ix| m1 = ix;
                     }
                     if (m0 < mn) mn = m0;
                     if (m1 > mx) mx = m1;
@@ -2304,8 +2341,8 @@ test "op bounds name the region a payload changes" {
     hide.deps_len = 1;
 
     const before = try doc.opVisBounds(&Op{ .hide = hide });
-    try std.testing.expectEqual(@as(u32, 1), before.min);
-    try std.testing.expectEqual(@as(u32, 1), before.max);
+    try std.testing.expectEqual(@as(u32, 0), before.min);
+    try std.testing.expectEqual(@as(u32, 2), before.max);
 
     _ = try doc.apply(MultiOp.one(&Op{ .hide = hide }));
     const after = try doc.opVisBounds(&Op{ .hide = hide });
@@ -2482,13 +2519,15 @@ test "undo walks back in rank order as edits; redo re-applies; author filter" {
     defer a.freeStep(&s1);
     // a's own greatest op is o2 (r2's bop is skipped by author filter).
     try std.testing.expectEqual(o2.id, s1.cursor.?);
+    _ = try a.apply(MultiOp.one(&s1.ops[0]));
     try expectRender(&a, "one!");
-    try std.testing.expectEqual(std.meta.Tag(Op).hide, std.meta.activeTag(s1.op));
+    try std.testing.expectEqual(std.meta.Tag(Op).hide, std.meta.activeTag(s1.ops[0]));
 
     // Next undo goes to o1.
     var s2 = (try a.undoOp(s1.cursor)) orelse return error.NoUndo2;
     defer a.freeStep(&s2);
     try std.testing.expectEqual(o1.id, s2.cursor.?);
+    _ = try a.apply(MultiOp.one(&s2.ops[0]));
     try expectRender(&a, "!");
 
     // Bottom: nothing left below o1.
@@ -2497,12 +2536,14 @@ test "undo walks back in rank order as edits; redo re-applies; author filter" {
     // Redo from o1 re-shows its run; next cursor is the next self-op (o2).
     var r1 = (try a.redoOp(s2.cursor)) orelse return error.NoRedo;
     defer a.freeStep(&r1);
+    _ = try a.apply(MultiOp.one(&r1.ops[0]));
     try expectRender(&a, "one!");
     try std.testing.expectEqual(o2.id, r1.cursor.?);
 
     // Redo from o2 re-shows "two".
     var r2 = (try a.redoOp(r1.cursor)) orelse return error.NoRedo2;
     defer a.freeStep(&r2);
+    _ = try a.apply(MultiOp.one(&r2.ops[0]));
     try expectRender(&a, "onetwo!");
 
     // Unknown cursor is an error.
@@ -2524,10 +2565,13 @@ test "undo/redo of a hide and of a show; interleaved peer rank; restored doc has
     var u = (try a.undoOp(null)) orelse return error.NoUndo;
     defer a.freeStep(&u);
     try std.testing.expectEqual(hide.id, u.cursor.?);
+    try expectRender(&a, "ad"); // emitted, not applied
+    _ = try a.applyOne(&u.ops[0]);
     try expectRender(&a, "abcd");
-    try std.testing.expectEqual(std.meta.Tag(Op).show, std.meta.activeTag(u.op));
+    try std.testing.expectEqual(std.meta.Tag(Op).show, std.meta.activeTag(u.ops[0]));
     var r = (try a.redoOp(u.cursor)) orelse return error.NoRedo;
     defer a.freeStep(&r);
+    _ = try a.apply(MultiOp.one(&r.ops[0]));
     try expectRender(&a, "ad");
 
     // Undo of a show = hide again.
@@ -2536,6 +2580,7 @@ test "undo/redo of a hide and of a show; interleaved peer rank; restored doc has
     var us = (try a.undoOp(null)) orelse return error.NoUndo2;
     defer a.freeStep(&us);
     try std.testing.expectEqual(show.id, us.cursor.?);
+    _ = try a.applyOne(&us.ops[0]);
     try expectRender(&a, "ad");
 
     // A snapshot-restored doc has no log: undo is null, and both undo and redo
@@ -2564,9 +2609,11 @@ test "undo skips a peer op whose rank sits between two self-ops" {
     var s1 = (try a.undoOp(null)) orelse return error.NoUndo;
     defer a.freeStep(&s1);
     try std.testing.expectEqual(o2.id, s1.cursor.?);
+    _ = try a.apply(MultiOp.one(&s1.ops[0]));
     try expectRender(&a, "abB");
     var s2 = (try a.undoOp(s1.cursor)) orelse return error.NoUndo2;
     defer a.freeStep(&s2);
     try std.testing.expectEqual(o1.id, s2.cursor.?);
+    _ = try a.apply(MultiOp.one(&s2.ops[0]));
     try expectRender(&a, "B");
 }

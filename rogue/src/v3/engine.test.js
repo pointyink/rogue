@@ -180,19 +180,22 @@ describe('v3 engine (shell surface)', () => {
       const f1 = /** @type {Uint8Array} */ (insert(a, 0, 'abc'))
       expect(b.merge(f1)).toBe(1)
 
+      // Undo emits a hide payload; it is an ordinary edit the shell applies.
       const u = a.undo(null)
       expect(u).not.toBeNull()
-      expect(a.render()).toBe('')
       expect(u?.nextCa).toBe('1:1')
-      // The compensating op is an ordinary payload for a peer.
+      expect(a.merge(/** @type {Uint8Array} */ (u?.payload))).toBe(1)
+      expect(a.render()).toBe('')
       expect(b.merge(/** @type {Uint8Array} */ (u?.payload))).toBe(1)
       expect(b.render()).toBe('')
 
       // Nothing below the undone op.
       expect(a.undo(u?.nextCa ?? null)).toBeNull()
 
+      // Redo emits a show payload that restores the text.
       const r = a.redo(u?.nextCa ?? null)
       expect(r).not.toBeNull()
+      expect(a.merge(/** @type {Uint8Array} */ (r?.payload))).toBe(1)
       expect(a.render()).toBe('abc')
       expect(b.merge(/** @type {Uint8Array} */ (r?.payload))).toBe(1)
       expect(b.render()).toBe('abc')

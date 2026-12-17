@@ -383,10 +383,16 @@ export fn v3_cursor() u64 {
 
 fn emitStep(step: *Doc.Step) i32 {
     _ = arena.reset(.retain_capacity);
-    const rc = emit(step.op);
-    if (rc < 0) return rc;
+    var total: usize = 0;
+    for (step.ops) |op| {
+        const bytes = codec.encode(arena.allocator(), op) catch return E_OOM;
+        if (total + bytes.len > out_cap) return E_OVERFLOW;
+        @memcpy(out_buf[total..][0..bytes.len], bytes);
+        total += bytes.len;
+    }
+    out_len = @intCast(total);
     last_cursor = if (step.cursor) |c| packId(c) else 0;
-    return rc;
+    return @intCast(total);
 }
 
 /// Undo the newest op of this replica below `cursor` (0 = from the top), as a
@@ -723,8 +729,9 @@ test "abi: show, ranged render, op bounds and the counters" {
     const hide_frame = try codec.encode(arena.allocator(), .{ .hide = hide });
     @memcpy(in_buf[0..hide_frame.len], hide_frame);
     try testing.expectEqual(@as(i32, 8), v3_op_bounds(@intCast(hide_frame.len)));
-    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, out_buf[0..4], .little));
-    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, out_buf[4..8], .little));
+    // Bracketed by visible neighbours ("a" and "c"): 0..2.
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, out_buf[0..4], .little));
+    try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, out_buf[4..8], .little));
 
     // A crafted target length is rejected, not turned into a slot index.
     hide.targets = &[_]Target{.{ .id = .{ .replica = 1, .seq = 2 }, .len = 0xffffffff }};
@@ -811,19 +818,30 @@ test "abi: undo and redo emit compensating frames; bottom and unknown cursor" {
     try testing.expect(v3_insert(0, 0, 6) > 0);
     try testing.expectEqual(@as(i32, 6), v3_render());
 
-    // Undo from the top: a fresh hide frame, and the doc hides the run.
+    // Undo from the top emits a hide frame; the doc is unchanged until the
+    // caller applies it (the shell's applyOp computes render bounds pre-undo).
     const undo_len = v3_undo(0);
     try testing.expect(undo_len > 0);
     const undo_cursor = v3_cursor();
     try testing.expect(undo_cursor != 0);
+    const undo_frame = try testing.allocator.dupe(u8, out_buf[0..@intCast(undo_len)]);
+    defer testing.allocator.free(undo_frame);
+    try testing.expectEqual(@as(i32, 6), v3_render());
+    @memcpy(in_buf[0..undo_frame.len], undo_frame);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(undo_frame.len)));
     try testing.expectEqual(@as(i32, 0), v3_render());
 
     // Nothing below the undone op: cursor names the undone op itself.
     try testing.expectEqual(@as(i32, 0), v3_undo(undo_cursor));
 
-    // Redo that op: a fresh show frame, and the text comes back.
+    // Redo emits a show frame; applying it restores the text.
     const redo_len = v3_redo(undo_cursor);
     try testing.expect(redo_len > 0);
+    const redo_frame = try testing.allocator.dupe(u8, out_buf[0..@intCast(redo_len)]);
+    defer testing.allocator.free(redo_frame);
+    try testing.expectEqual(@as(i32, 0), v3_render());
+    @memcpy(in_buf[0..redo_frame.len], redo_frame);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(redo_frame.len)));
     try testing.expectEqual(@as(i32, 6), v3_render());
 
     // Unknown cursor is an error, not "nothing to undo".
