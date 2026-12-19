@@ -1,8 +1,8 @@
 // @ts-check
 import { diff_match_patch } from "diff-match-patch";
 import DOMPurify from "dompurify";
-import wasmBase64 from "./rogue.wasm.js";
-import { CrdtErrorKind, parseCrdtError } from "./crdt_error.js";
+import { CrdtErrorKind } from "./crdt_error.js";
+import { createV2Engine } from "./v2/engine.js";
 import {
   buildRope,
   getOpenTag,
@@ -95,6 +95,9 @@ export function nodeSpan(rope, node) {
  *   random u16). Override it to keep a stable identity across reloads — per-author
  *   undo, presence, and cursor attribution key off it — or to coordinate ids
  *   server-side so concurrent replicas never collide (the u16 space is ~65k).
+ * @property {typeof import('./v2/engine.js').createV2Engine} [createEngine] The
+ *   engine factory. Defaults to v2; pass v3's to run a v3 document. One document
+ *   is one format — never mix engines within a doc.
  * @property {(payload: Uint8Array) => void} [onCommit]
  * @property {number} [maxOpBytes = 8388608] Hard cap on a single committed op
  *   batch (one edit = one wire frame). An edit whose inserts exceed this is
@@ -258,68 +261,16 @@ export async function createRogueNode({
   unwrapNode = defaultUnwrapNode,
   opaqueNode = defaultOpaqueNode,
   validateHtml = validHtml,
+  createEngine = createV2Engine,
 }) {
-  const wasmBytes = Uint8Array.from(atob(wasmBase64), (c) => c.charCodeAt(0));
-
-  // mem is assigned after instantiation; jsLog is called only at runtime so the
-  // reference is always valid by then.
-  /** @type {WebAssembly.Memory} */
-  let mem;
-  const { instance } = await WebAssembly.instantiate(wasmBytes, {
-    env: {
-      jsLog: (/** @type {number} */ ptr, /** @type {number} */ len) =>
-        console.log(
-          "[wasm]",
-          new TextDecoder().decode(new Uint8Array(mem.buffer, ptr, len)),
-        ),
-    },
+  // The engine is injected: v2 by default, v3 behind the same surface once the
+  // ported fuzz and the e2e trio are green against it. One doc is one format.
+  const engine = await createEngine({
+    onError,
+    replica: replicaId,
+    capacity: 1 << 16,
   });
-
-  // Destructure immediately so closures below don't close over a post-await const
-  // (Vite's async transform creates a TDZ on const bindings captured by closures).
-  const exp = /** @type {any} */ (instance.exports);
-  mem = exp.memory;
-  const {
-    rogue_init,
-    rogue_in_ptr,
-    rogue_out_ptr,
-    rogue_out_len,
-    rogue_render,
-    rogue_render_range,
-    rogue_render_at,
-    rogue_render_at_range,
-    rogue_addr_of_range,
-    rogue_begin_batch,
-    rogue_hide,
-    rogue_insert,
-    rogue_commit_batch,
-    rogue_undo,
-    rogue_redo,
-    rogue_merge,
-    rogue_revert_tail,
-    rogue_deinit,
-    rogue_op_bounds,
-    rogue_vis_len,
-    rogue_id_at,
-    rogue_vis_ix,
-    rogue_prev_vis,
-    rogue_next_vis,
-    rogue_head,
-    rogue_ca_len,
-    rogue_set_debug_logging,
-    rogue_set_author,
-    rogue_reserve,
-    rogue_used_bytes,
-  } = exp;
-
-  // Small initial SoA capacity — the doc grows toward max_nodes (2M) on demand,
-  // so a tiny doc doesn't reserve ~100MB of WASM memory upfront.
-  if (!rogue_init(replicaId, 1 << 16)) {
-    throw new Error("rogue_init failed — out of memory allocating the CRDT");
-  }
-
-  const inPtr = rogue_in_ptr();
-  const outPtr = rogue_out_ptr();
+  const crdt = engine;
 
   // The rope always exists (empty document ⇒ empty rope, never null), so no call
   // site has to null-check it. Built from the editor's current content up front.
@@ -341,9 +292,9 @@ export async function createRogueNode({
   } catch {
     /* no ambient location — stays off */
   }
-  // Mirror the flag into the WASM module so its own logs (undo cursor, getOp,
-  // ...) are gated by the same ?debug=sync switch.
-  rogue_set_debug_logging(debugSync ? 1 : 0);
+  // Mirror the flag into the engine so its own logs (undo cursor, getOp, ...)
+  // are gated by the same ?debug=sync switch.
+  engine.setDebugLogging(debugSync);
   // Debug/bisect knob (read at runtime): when true, both the local diff and the
   // op render take their whole-document paths, bypassing all scoped machinery.
   // Lets a test isolate whether a divergence is in the surgical update or the CRDT.
@@ -352,204 +303,6 @@ export async function createRogueNode({
   // Signature of the last-reported divergence, so a sticky mismatch isn't
   // re-shouted every settle (see assertConsistent).
   let lastDivergenceKey = "";
-
-  /** Write a UTF-8 string into in_buf. Used for NodeId queries (`"r:s"`) and
-   *  the bounds output format — wire op payloads now go through `writeBytes`.
-   *  @param {string} str @returns {number} bytes written */
-  function writeUtf8(str) {
-    const bytes = new TextEncoder().encode(str);
-    new Uint8Array(mem.buffer, inPtr, bytes.length).set(bytes);
-    return bytes.length;
-  }
-
-  /** Write a binary payload (multi_op_v0) into in_buf.
-   *  @param {Uint8Array} bytes @returns {number} bytes written */
-  function writeBytes(bytes) {
-    new Uint8Array(mem.buffer, inPtr, bytes.byteLength).set(bytes);
-    return bytes.byteLength;
-  }
-
-  /** Read a binary payload (multi_op_v0) from out_buf as a copy. We can't
-   *  hand back a Uint8Array view of WASM memory because a subsequent WASM
-   *  call can resize/move the linear memory; copy keeps callers safe. */
-  function readBytes() {
-    const len = rogue_out_len();
-    const out = new Uint8Array(len);
-    out.set(new Uint8Array(mem.buffer, outPtr, len));
-    return out;
-  }
-
-  /** Write a UTF-16LE string into in_buf at a byte offset. @param {number} byteOffset @param {string} str @returns {number} bytes written */
-  function writeUtf16At(byteOffset, str) {
-    const view = new Uint16Array(mem.buffer, inPtr + byteOffset, str.length);
-    for (let i = 0; i < str.length; i++) view[i] = str.charCodeAt(i);
-    return str.length * 2;
-  }
-
-  /** Read UTF-8 bytes from out_buf (for JSON op payloads and NodeId strings). @returns {string} */
-  function readUtf8() {
-    return new TextDecoder().decode(
-      new Uint8Array(mem.buffer, outPtr, rogue_out_len()),
-    );
-  }
-
-  /** Read the content-address JSON that rogue_undo wrote back into in_buf. */
-  function readCa() {
-    return new TextDecoder().decode(
-      new Uint8Array(mem.buffer, inPtr, rogue_ca_len()),
-    );
-  }
-
-  /** Read UTF-16LE bytes from out_buf (for HTML render output). @returns {string} */
-  function readUtf16() {
-    return new TextDecoder("utf-16le").decode(
-      new Uint8Array(mem.buffer, outPtr, rogue_out_len()),
-    );
-  }
-
-  /** Read + parse the structured error the WASM wrote into out_buf after a
-   *  failed call. @returns {import('./crdt_error.js').CrdtError | null} */
-  function readCrdtError() {
-    return parseCrdtError(readUtf8());
-  }
-
-  // ═══════════════════════════════════════════════════════════
-  // crdt — the CRDT model: vis indices, node ids, render, merge.
-  // ═══════════════════════════════════════════════════════════
-  let crdt = {
-    /** Render the doc, or the inclusive range between two node ids. Returns
-     *  null if a scoped render hits a stale fencepost id (caller should fall
-     *  back to a full-doc diff) — an empty string on a real render failure.
-     *  @param {string} [startId] @param {string} [endId]
-     *  @returns {string | null} */
-    render(startId, endId) {
-      const ok =
-        startId === undefined
-          ? rogue_render()
-          : rogue_render_range(writeUtf8(`${startId}\n${endId}`));
-      if (!ok) {
-        const err = readCrdtError();
-        if (err?.type === CrdtErrorKind.unknown_id) {
-          // A scoped-render fencepost no longer exists (the region moved under
-          // an edit). Recoverable — signal the caller to fall back rather than
-          // surfacing a spurious error.
-          return null;
-        }
-        // Genuine render failure (out_buf overflow / OOM). The WASM wrote a
-        // structured error; surface it and return "" rather than stale bytes.
-        console.error("[sync] render failed", err);
-        onError?.(err ?? { type: -1, name: "unknown" });
-        return "";
-      }
-      return readUtf16();
-    },
-
-    /** Render the doc (or a range) at a historical content address. `addr` is the
-     *  JSON [replica_id, seq] array as produced by addrOf()/head(). Returns null on
-     *  a stale fencepost / bad range (caller should fall back), "" on a real failure.
-     *  @param {string} addr @param {string} [startId] @param {string} [endId]
-     *  @returns {string | null} */
-    renderAt(addr, startId, endId) {
-      const ok =
-        startId === undefined
-          ? rogue_render_at(writeUtf8(addr))
-          : rogue_render_at_range(writeUtf8(`${addr}\n${startId}\n${endId}`));
-      if (!ok) {
-        const err = readCrdtError();
-        if (err?.type === CrdtErrorKind.unknown_id || err?.type === CrdtErrorKind.out_of_bounds) {
-          return null;
-        }
-        console.error("[sync] renderAt failed", err);
-        onError?.(err ?? { type: -1, name: "unknown" });
-        return "";
-      }
-      return readUtf16();
-    },
-
-    /** The content address (JSON [replica_id, seq] array) of the doc or a range.
-     *  Returns null on a stale fencepost / bad range.
-     *  @param {string} [startId] @param {string} [endId]
-     *  @returns {string | null} */
-    addrOf(startId, endId) {
-      if (startId === undefined) {
-        rogue_head();
-        return readUtf8();
-      }
-      if (!rogue_addr_of_range(writeUtf8(`${startId}\n${endId}`))) {
-        const err = readCrdtError();
-        if (err?.type === CrdtErrorKind.unknown_id || err?.type === CrdtErrorKind.out_of_bounds) {
-          return null;
-        }
-        console.error("[sync] addrOf failed", err);
-        onError?.(err ?? { type: -1, name: "unknown" });
-        return null;
-      }
-      return readUtf8();
-    },
-
-    /** The two visible neighbors bracketing a payload's content — valid before
-     *  applying (predicted landing spot) and after (the op's own chars, via
-     *  prev_vis/next_vis). @param {Uint8Array} payload */
-    visIxBounds(payload) {
-      if (rogue_op_bounds(writeBytes(payload)) === 0) return null;
-      const parts = readUtf8().split(",");
-      return { minIx: parseInt(parts[0], 10), maxIx: parseInt(parts[1], 10) };
-    },
-
-    /** The node id at a vis index, as "r:s". @param {number} ix */
-    idAtVisIx(ix) {
-      if (!rogue_id_at(ix)) return null;
-      return readUtf8();
-    },
-
-    /** The vis index of a node id, or null if not visible. @param {string} id */
-    visIxOf(id) {
-      const n = rogue_vis_ix(writeUtf8(id));
-      return n < 0 ? null : n;
-    },
-
-    /** The visible node id after `id`, or null past the end. @param {string} id */
-    nextVisId(id) {
-      return rogue_next_vis(writeUtf8(id)) ? readUtf8() : null;
-    },
-
-    /** The visible node id before `id`, or null past the start. @param {string} id */
-    prevVisId(id) {
-      return rogue_prev_vis(writeUtf8(id)) ? readUtf8() : null;
-    },
-
-    visLen() {
-      return rogue_vis_len();
-    },
-
-    /** @param {Uint8Array} payload
-     *  @returns {number} 1 = applied, 0 = parkable, -1 = permanently malformed */
-    merge(payload) {
-      return rogue_merge(writeBytes(payload));
-    },
-
-    /** @param {number} k @returns {number} groups actually reverted */
-    revertTail(k) {
-      return rogue_revert_tail(k);
-    },
-
-    /** Step inward from a captured region's outside brackets to the ids of the
-     *  region's *current* content (post-mutation). Null when the region is empty
-     *  or runs off a doc edge. @param {{ startCrdtId: (string|null), endCrdtId: (string|null) }} region */
-    contentRange(region) {
-      const startId = region.startCrdtId
-        ? crdt.nextVisId(region.startCrdtId)
-        : crdt.idAtVisIx(0);
-      const endId = region.endCrdtId
-        ? crdt.prevVisId(region.endCrdtId)
-        : crdt.idAtVisIx(crdt.visLen() - 1);
-      if (!startId || !endId) return null;
-      const sp = crdt.visIxOf(startId);
-      const ep = crdt.visIxOf(endId);
-      if (sp === null || ep === null || sp > ep) return null;
-      return { startId, endId };
-    },
-  };
 
   // ═══════════════════════════════════════════════════════════
   // dom — DOM tree walking, mutation, and region resolution.
@@ -999,49 +752,45 @@ export async function createRogueNode({
     );
     if (anchorHtml === null || focusHtml === null) return null;
 
-    const visLen = rogue_vis_len();
+    const visLen = engine.visLen();
 
     // Collapsed at end of doc: both offsets past last char.
     if (anchorHtml === focusHtml && anchorHtml >= visLen) {
       if (visLen === 0) return null;
-      if (!rogue_id_at(visLen - 1)) return null;
-      const id = readUtf8();
-      return { anchorId: id, focusId: id, focusInclusive: true };
+      const last = engine.idAt(visLen - 1);
+      if (!last) return null;
+      return { anchorId: last, focusId: last, focusInclusive: true };
     }
 
     // Resolve each endpoint. At end-of-doc, use last char inclusive.
-    let anchorId,
-      anchorInclusive = false;
-    if (!rogue_id_at(anchorHtml)) {
+    let anchorId = engine.idAt(anchorHtml);
+    let anchorInclusive = false;
+    if (!anchorId) {
       if (anchorHtml >= visLen && visLen > 0) {
-        rogue_id_at(visLen - 1);
-        anchorId = readUtf8();
+        anchorId = engine.idAt(visLen - 1);
         anchorInclusive = true;
       } else {
         return null;
       }
-    } else {
-      anchorId = readUtf8();
     }
+    if (!anchorId) return null;
 
     // Collapsed mid-doc.
     if (anchorHtml === focusHtml) {
       return { anchorId, focusId: anchorId };
     }
 
-    let focusId,
-      focusInclusive = false;
-    if (!rogue_id_at(focusHtml)) {
+    let focusId = engine.idAt(focusHtml);
+    let focusInclusive = false;
+    if (!focusId) {
       if (focusHtml >= visLen && visLen > 0) {
-        rogue_id_at(visLen - 1);
-        focusId = readUtf8();
+        focusId = engine.idAt(visLen - 1);
         focusInclusive = true;
       } else {
         return null;
       }
-    } else {
-      focusId = readUtf8();
     }
+    if (!focusId) return null;
 
     // Normalize: anchorId = left edge, focusId = right edge.
     let leftId, rightId, rightInclusive;
@@ -1074,16 +823,16 @@ export async function createRogueNode({
     if (!saved) return;
     programmaticSelection = true;
     try {
-      const visLen = rogue_vis_len();
+      const visLen = engine.visLen();
 
       // Resolve anchor (left edge): if deleted, look left; if nothing there, use 0.
       let anchorWasDeleted = false;
-      let anchorIx = rogue_vis_ix(writeUtf8(saved.anchorId));
-      if (anchorIx < 0) {
+      const anchorRaw = engine.visIx(saved.anchorId);
+      let anchorIx = anchorRaw ?? 0;
+      if (anchorRaw === null) {
         anchorWasDeleted = true;
-        const found = rogue_prev_vis(writeUtf8(saved.anchorId));
-        const prevId = found ? readUtf8() : null;
-        anchorIx = prevId ? rogue_vis_ix(writeUtf8(prevId)) : 0;
+        const prevId = engine.prevVis(saved.anchorId);
+        anchorIx = prevId ? engine.visIx(prevId) ?? 0 : 0;
       }
 
       const anchor = rope.visIxToDomPos(anchorIx);
@@ -1112,11 +861,11 @@ export async function createRogueNode({
       }
 
       // Resolve focus (right edge): if deleted, look right; if nothing, end of doc.
-      const rawFocusIx = rogue_vis_ix(writeUtf8(saved.focusId));
+      const rawFocusIx = engine.visIx(saved.focusId);
       let focus = null;
       let focusWasDeleted = false;
 
-      if (rawFocusIx >= 0) {
+      if (rawFocusIx !== null) {
         if (saved.focusInclusive) {
           focus =
             rope.visIxToDomPos(rawFocusIx + 1) ?? endOfDocPos(rope, visLen);
@@ -1125,10 +874,10 @@ export async function createRogueNode({
         }
       } else {
         focusWasDeleted = true;
-        const found = rogue_next_vis(writeUtf8(saved.focusId));
-        if (found) {
-          const nextIx = rogue_vis_ix(writeUtf8(readUtf8()));
-          focus = rope.visIxToDomPos(nextIx);
+        const nextId = engine.nextVis(saved.focusId);
+        if (nextId) {
+          const nextIx = engine.visIx(nextId);
+          focus = nextIx === null ? null : rope.visIxToDomPos(nextIx);
         } else {
           focus = endOfDocPos(rope, visLen);
         }
@@ -1148,7 +897,7 @@ export async function createRogueNode({
         return;
       }
 
-      if (rawFocusIx >= 0 && rawFocusIx <= anchorIx) {
+      if (rawFocusIx !== null && rawFocusIx <= anchorIx) {
         win
           .getSelection()
           ?.setBaseAndExtent(
@@ -1214,8 +963,7 @@ export async function createRogueNode({
 
   /** The document head as a content-address JSON string. */
   function rogueHead() {
-    rogue_head();
-    return readUtf8();
+    return engine.head();
   }
 
   /** Invert the op at `ca`, returning its inverse payload and the decremented
@@ -1224,8 +972,7 @@ export async function createRogueNode({
    *  @param {string | null} ca @returns {{ payload: Uint8Array, nextCa: string } | null} */
   function rogueUndo(ca) {
     const frontier = ca ?? rogueHead();
-    if (!rogue_undo(writeUtf8(frontier))) return null;
-    return { payload: readBytes(), nextCa: readCa() };
+    return engine.undo(frontier);
   }
 
   /** Invert the next op past `ca`, returning its inverse payload and the advanced
@@ -1233,8 +980,7 @@ export async function createRogueNode({
    *  of rogueUndo: "move forward" re-inverts the next group, which re-applies it
    *  when that group was an undo's inverse. @param {string} ca */
   function rogueRedo(ca) {
-    if (!rogue_redo(writeUtf8(ca))) return null;
-    return { payload: readBytes(), nextCa: readCa() };
+    return engine.redo(ca);
   }
 
   /** The largest applied group id, for `maxGid` after a revert.
@@ -1308,7 +1054,7 @@ export async function createRogueNode({
     const topScope = levels && levels.length > 0 ? levels[levels.length - 1] : null;
 
     const applied = timed("wasm_batch", () => {
-      rogue_begin_batch();
+      engine.beginBatch();
       let pos = offset;
       let bufOff = 0;
       let stampFailed = false;
@@ -1316,11 +1062,11 @@ export async function createRogueNode({
         if (op === 0) {
           pos += text.length;
         } else if (op === -1) {
-          if (!rogue_hide(pos, text.length)) { stampFailed = true; break; }
+          if (!engine.hide(pos, text.length)) { stampFailed = true; break; }
           pos += text.length;
         } else {
-          const byteLen = writeUtf16At(bufOff, text);
-          if (!rogue_insert(pos, bufOff, byteLen)) { stampFailed = true; break; }
+          const byteLen = engine.writeTextAt(bufOff, text);
+          if (!engine.insert(pos, bufOff, byteLen)) { stampFailed = true; break; }
           bufOff += byteLen;
         }
       }
@@ -1329,17 +1075,17 @@ export async function createRogueNode({
         // batch is partial and must not commit. Discard it (the next begin_batch
         // clears op_buf) and revert the DOM to the CRDT instead of silently
         // committing a desynced subset.
-        const err = readCrdtError();
+        const err = engine.readCrdtError();
         console.error("[sync] local edit stamp failed", err);
         onError?.(err ?? { type: -1, name: "unknown" });
         dom.forceFullRender();
         return false;
       }
-      const committed = rogue_commit_batch();
+      const committed = engine.commitBatch();
       if (committed === -1) {
         // Merge failed — the pre-check left the CRDT untouched, so just revert
         // the DOM (discard the edit) and report instead of silently desyncing.
-        const err = readCrdtError();
+        const err = engine.readCrdtError();
         console.error("[sync] local commit failed", err);
         if (err?.type === CrdtErrorKind.out_of_memory) onDocTooLarge?.();
         else onError?.(err ?? { type: -1, name: "unknown" });
@@ -1347,7 +1093,7 @@ export async function createRogueNode({
         return false;
       }
       if (committed) {
-        const payload = readBytes();
+        const payload = committed;
         const gid = gidOf(payload);
         trackApplied(gid, payload);
 
@@ -1541,8 +1287,7 @@ export async function createRogueNode({
    *  below uses it per settle.
    *  @returns {{ ok: boolean, crdt: string, dom: string }} */
   function checkConsistent() {
-    rogue_render();
-    const crdtStr = readUtf16();
+    const crdtStr = engine.renderText();
     const domStr = cleanInnerHtml();
     return { ok: crdtStr === domStr, crdt: crdtStr, dom: domStr };
   }
@@ -1838,29 +1583,14 @@ export async function createRogueNode({
   win.rogue = {
     editorRoot: () => editorRoot,
     rope: () => rope,
-    visLen: () => rogue_vis_len(),
-    idAt: (/** @type {number} */ visIx) => {
-      if (!rogue_id_at(visIx)) return null;
-      return readUtf8();
-    },
-    visIx: (/** @type {string} */ id) => {
-      const n = rogue_vis_ix(writeUtf8(id));
-      return n < 0 ? null : n;
-    },
-    prevVis: (/** @type {string} */ id) => {
-      const f = rogue_prev_vis(writeUtf8(id));
-      return f ? readUtf8() : null;
-    },
-    nextVis: (/** @type {string} */ id) => {
-      const f = rogue_next_vis(writeUtf8(id));
-      return f ? readUtf8() : null;
-    },
+    visLen: () => engine.visLen(),
+    idAt: (/** @type {number} */ visIx) => engine.idAt(visIx),
+    visIx: (/** @type {string} */ id) => engine.visIx(id),
+    prevVis: (/** @type {string} */ id) => engine.prevVis(id),
+    nextVis: (/** @type {string} */ id) => engine.nextVis(id),
     saveCursor: () => saveCursor(),
     cursorIds: () => cursorIds,
-    render: () => {
-      rogue_render();
-      return readUtf16();
-    },
+    render: () => engine.renderText(),
   };
 
   // Ops that arrived before their parents (rogue_merge returned 0 →
@@ -1876,13 +1606,12 @@ export async function createRogueNode({
   /** Ops dropped at PARKED_CAP. Non-zero means our history is known-incomplete. */
   let parkedDropped = 0;
 
-  /** @typedef {{ replica: number, seq: number }} Gid */
+  /** @typedef {{ replica: number, seq: number, rank?: number }} Gid */
 
   /** The group id of a multi_op_v0 payload.
    *  @param {Uint8Array} payload @returns {Gid} */
   function gidOf(payload) {
-    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-    return { replica: view.getUint16(0, true), seq: view.getUint32(2, true) };
+    return engine.payloadGid(payload);
   }
 
   /** @param {Gid} gid @returns {string} */
@@ -1893,6 +1622,9 @@ export async function createRogueNode({
   /** Compare group ids in (seq, replica) order.
    *  @param {Gid} a @param {Gid} b @returns {number} */
   function cmpGid(a, b) {
+    // v3 gids carry the op rank and order by (rank, replica, seq); v2 gids have
+    // no rank and order by (seq, replica).
+    if (a.rank !== undefined && b.rank !== undefined) return a.rank - b.rank || a.replica - b.replica || a.seq - b.seq;
     return a.seq - b.seq || a.replica - b.replica;
   }
 
@@ -2072,7 +1804,7 @@ export async function createRogueNode({
       if (merged < 0) {
         // Permanently malformed or at-capacity — it can never apply, so drop it
         // loudly rather than silently. The WASM wrote a structured error.
-        const err = readCrdtError();
+        const err = engine.readCrdtError();
         console.error("[sync] dropping un-mergeable op", gid, err);
         onError?.(err ?? { type: -1, name: "unknown" });
         return 'rejected';
@@ -2269,7 +2001,7 @@ export async function createRogueNode({
       visLen: crdt.visLen(),
       ops: appliedGroups.length,
       opBytes: appliedBytes,
-      crdtBytes: rogue_used_bytes(),
+      crdtBytes: engine.usedBytes(),
       parked: parkedOps.length,
       parkedDropped,
     };
@@ -2401,7 +2133,7 @@ export async function createRogueNode({
      *  doc loads in one shot instead of realloc'ing as ops stream in. The
      *  estimate is rough — the engine still grows on demand as a backstop. */
     reserve(/** @type {number} */ nodes) {
-      if (nodes > 0) rogue_reserve(nodes);
+      if (nodes > 0) engine.reserve(nodes);
     },
 
     /** O(1) size/integrity numbers (see NodeStats). Cheap enough to poll. */
@@ -2422,7 +2154,7 @@ export async function createRogueNode({
      *  seeded from the shared clock; ids must be unique per doc and unused by any
      *  other writer. Throws on allocation failure. */
     setAuthor(/** @type {number} */ author) {
-      if (!rogue_set_author(author)) throw new Error("rogue_set_author failed — out of memory");
+      if (!engine.setAuthor(author)) throw new Error("rogue_set_author failed — out of memory");
     },
 
     undo,
@@ -2436,7 +2168,7 @@ export async function createRogueNode({
     /** Flip the divergence detector on/off at runtime (default: ?debug=sync). */
     setSyncDebug(/** @type {boolean} */ on) {
       debugSync = !!on;
-      rogue_set_debug_logging(on ? 1 : 0);
+      engine.setDebugLogging(on);
     },
 
     /** Mark the next local commit as a genuine user edit so it resets the undo
@@ -2477,7 +2209,7 @@ export async function createRogueNode({
       editorRoot.removeEventListener("focusout", releaseComposition);
       doc.removeEventListener("selectionchange", onSelectionChange);
       observer?.disconnect();
-      rogue_deinit();
+      engine.deinit();
     },
   };
 }

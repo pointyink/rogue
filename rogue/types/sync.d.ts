@@ -42,6 +42,9 @@ export function nodeSpan(rope: NonNullable<ReturnType<typeof buildRope>>, node: 
  *   random u16). Override it to keep a stable identity across reloads — per-author
  *   undo, presence, and cursor attribution key off it — or to coordinate ids
  *   server-side so concurrent replicas never collide (the u16 space is ~65k).
+ * @property {typeof import('./v2/engine.js').createV2Engine} [createEngine] The
+ *   engine factory. Defaults to v2; pass v3's to run a v3 document. One document
+ *   is one format — never mix engines within a doc.
  * @property {(payload: Uint8Array) => void} [onCommit]
  * @property {number} [maxOpBytes = 8388608] Hard cap on a single committed op
  *   batch (one edit = one wire frame). An edit whose inserts exceed this is
@@ -179,7 +182,7 @@ export function nodeSpan(rope: NonNullable<ReturnType<typeof buildRope>>, node: 
  * @param {RogueNodeOptions} options
  * @returns {Promise<RogueNode>}
  */
-export function createRogueNode({ element: editorRoot, replicaId, onCommit, maxOpBytes, onOpTooLarge, onDocTooLarge, onBadEdit, skipOps, onRejectOps, sizeWarn, onSizeWarning, onError, onChange, paste, doc, win, serializeNode, omitNode, unwrapNode, opaqueNode, validateHtml, }: RogueNodeOptions): Promise<RogueNode>;
+export function createRogueNode({ element: editorRoot, replicaId, onCommit, maxOpBytes, onOpTooLarge, onDocTooLarge, onBadEdit, skipOps, onRejectOps, sizeWarn, onSizeWarning, onError, onChange, paste, doc, win, serializeNode, omitNode, unwrapNode, opaqueNode, validateHtml, createEngine, }: RogueNodeOptions): Promise<RogueNode>;
 export type RogueNodeOptions = {
     /**
      * The container the engine renders into and
@@ -196,6 +199,12 @@ export type RogueNodeOptions = {
      * server-side so concurrent replicas never collide (the u16 space is ~65k).
      */
     replicaId?: number | undefined;
+    /**
+     * The
+     * engine factory. Defaults to v2; pass v3's to run a v3 document. One document
+     * is one format — never mix engines within a doc.
+     */
+    createEngine?: typeof createV2Engine | undefined;
     onCommit?: ((payload: Uint8Array) => void) | undefined;
     /**
      * Hard cap on a single committed op
@@ -417,3 +426,4 @@ export type RogueNode = {
     destroy: () => void;
 };
 import { buildRope } from "./dom_rope.js";
+import { createV2Engine } from "./v2/engine.js";

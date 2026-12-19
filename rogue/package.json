@@ -49,8 +49,9 @@
     "test:watch": "vitest",
     "build:wasm": "zig build wasm -Doptimize=ReleaseFast && node scripts/emit-wasm.mjs && node scripts/emit-wasm-u8.mjs",
     "build:types": "tsc -p tsconfig.types.json",
-    "build:dist": "rm -rf dist && esbuild src/index.js src/sync.js src/dom_rope.js src/comments.js src/suggestions.js src/editor-session.js src/presence.js src/crdt_error.js src/replica.js src/checkpoint.js src/rogue_text.js src/oplog.js src/sync-client.js src/doc-cache.js src/doc-bus.js src/headless.js src/rogue.wasm.js --minify --outdir=dist --format=esm --platform=neutral",
-    "prepublishOnly": "npm run build:dist && npm run build:types"
+    "build:dist": "rm -rf dist && esbuild src/index.js src/sync.js src/dom_rope.js src/comments.js src/suggestions.js src/editor-session.js src/presence.js src/crdt_error.js src/replica.js src/checkpoint.js src/rogue_text.js src/oplog.js src/sync-client.js src/doc-cache.js src/doc-bus.js src/headless.js src/rogue.wasm.js src/v3/engine.js src/v3/rogue.wasm.js --minify --outdir=dist --format=esm --platform=neutral",
+    "prepublishOnly": "npm run build:dist && npm run build:types",
+    "build:wasm:v3": "zig build wasm-v3 -Doptimize=ReleaseSmall && node scripts/emit-wasm-v3.mjs"
   },
   "dependencies": {
     "@pointyink/serde": "^0.8.0",

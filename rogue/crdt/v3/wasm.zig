@@ -1,0 +1,901 @@
+//! The v3 wasm ABI. A separate module and a separate artifact from v2's
+//! `crdt/wasm.zig`, so v2's exports, its committed base64 module and its
+//! `wasm-check` are untouched.
+//!
+//! Shape, deliberately the same discipline as v2:
+//!   * one static input buffer and one static output buffer, both aligned, so
+//!     nothing is allocated across the JS boundary and no pointer into linear
+//!     memory is ever handed back;
+//!   * JS writes bytes/text into `in_buf` via `v3_in_ptr()` and reads results
+//!     from `v3_out_ptr()` immediately, copying anything it keeps (a wasm
+//!     `memory.grow` detaches existing views);
+//!   * ids cross as packed u64 `(replica << 32) | seq`, 0 = none.
+//!
+//! `v3_apply` takes a *payload*: frames concatenated in serialized order,
+//! applied as one MultiOp, all-or-nothing. `v3_insert`/`v3_hide`/`v3_show`
+//! add a local op to the open batch (or, outside a batch, apply it immediately
+//! and write its encoded frame to `out_buf`).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const doc_mod = @import("doc.zig");
+const codec = @import("codec.zig");
+
+const Doc = doc_mod.Doc;
+const MultiOp = doc_mod.MultiOp;
+const Op = doc_mod.Op;
+const EventId = doc_mod.EventId;
+const Target = doc_mod.Target;
+
+/// Status codes. Negative is an error; non-negative is a count or byte length
+/// (each export documents which).
+pub const E_INVALID: i32 = -1;
+pub const E_MISSING_DEP: i32 = -2;
+pub const E_MISSING_ANCHOR: i32 = -3;
+pub const E_MISSING_TARGET: i32 = -4;
+pub const E_OOM: i32 = -5;
+pub const E_STATE: i32 = -6;
+pub const E_OVERFLOW: i32 = -7;
+pub const E_UNKNOWN_ID: i32 = -8;
+pub const E_INVALID_RANGE: i32 = -9;
+pub const E_TOO_MANY_DEPS: i32 = -10;
+pub const E_TOO_MANY_OPS: i32 = -11;
+pub const E_SEQ_OUT_OF_RANGE: i32 = -12;
+pub const E_BAD_UNWIND: i32 = -13;
+pub const E_OUT_OF_ORDER: i32 = -14;
+
+/// 1 MB of payload (or UTF-16 text) in, 8 MB of render/snapshot out. Both are
+/// static pages of linear memory, so `v3_used_bytes` excludes them, exactly
+/// like v2's `rogue_used_bytes` caveat.
+const in_cap: usize = 1 << 20;
+const out_cap: usize = 8 << 20;
+
+var in_buf: [in_cap]u8 align(8) = undefined;
+var out_buf: [out_cap]u8 align(8) = undefined;
+
+var doc: ?*Doc = null;
+var out_len: u32 = 0;
+
+var last_cursor: u64 = 0;
+
+/// The open local-edit batch (`Doc.Batch`), applied as one MultiOp by
+/// `v3_commit_batch` — the same call remote payloads use. Text and target
+/// buffers are arena-allocated because `in_buf` is reused between calls in the
+/// batch; dropping the arena and the batch aborts without touching the document.
+var batch_on = false;
+var batch: Doc.Batch = undefined;
+var batch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+
+/// Counts live bytes so the host can report real CRDT memory instead of
+/// `memory.buffer.byteLength`, which over-reports by the static buffers.
+const Counting = struct {
+    child: std.mem.Allocator,
+    live: u64 = 0,
+
+    fn init(child: std.mem.Allocator) Counting {
+        return .{ .child = child };
+    }
+
+    fn allocator(self: *Counting) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, alignment, ra) orelse return null;
+        self.live += len;
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(buf, alignment, new_len, ra)) return false;
+        self.live = self.live - buf.len + new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(buf, alignment, new_len, ra) orelse return null;
+        self.live = self.live - buf.len + new_len;
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        self.live -= buf.len;
+        self.child.rawFree(buf, alignment, ra);
+    }
+};
+
+var counting = Counting.init(if (builtin.target.cpu.arch.isWasm())
+    std.heap.wasm_allocator
+else
+    std.heap.page_allocator);
+
+/// Bumped per export call; the arena keeps its capacity, so a call loop does
+/// not re-grow memory.
+var arena = std.heap.ArenaAllocator.init(counting.allocator());
+
+fn status(err: anyerror) i32 {
+    return switch (err) {
+        error.MissingDep => E_MISSING_DEP,
+        error.MissingAnchor => E_MISSING_ANCHOR,
+        error.MissingTarget => E_MISSING_TARGET,
+        error.OutOfOrder => E_OUT_OF_ORDER,
+        error.OutOfMemory => E_OOM,
+        // A backlog past SEQ_WINDOW is a resync signal, not memory exhaustion.
+        error.SeqOutOfRange => E_SEQ_OUT_OF_RANGE,
+        error.UnknownId => E_UNKNOWN_ID,
+        error.InvalidRange => E_INVALID_RANGE,
+        error.TooManyDeps => E_TOO_MANY_DEPS,
+        // A local target buffer that was too small, not a frontier ceiling.
+        error.TooManyTargets => E_OVERFLOW,
+        error.TooManyOps => E_TOO_MANY_OPS,
+        else => E_INVALID,
+    };
+}
+
+fn packId(id: EventId) u64 {
+    return (@as(u64, id.replica) << 32) | id.seq;
+}
+
+fn unpackId(id: u64) ?EventId {
+    const replica: u16 = @truncate(id >> 32);
+    const seq: u32 = @truncate(id);
+    if (replica == 0 or seq == 0) return null;
+    return .{ .replica = replica, .seq = seq };
+}
+
+// ── module and buffers ─────────────────────────────────────────────────────
+
+export fn v3_in_ptr() [*]u8 {
+    return &in_buf;
+}
+
+export fn v3_out_ptr() [*]u8 {
+    return &out_buf;
+}
+
+export fn v3_in_cap() u32 {
+    return in_cap;
+}
+
+export fn v3_out_cap() u32 {
+    return out_cap;
+}
+
+/// Current output length in bytes, set by the last export that wrote output.
+export fn v3_out_len() u32 {
+    return out_len;
+}
+
+/// Create the document. `cap` is the expected character count; the doc grows by
+/// doubling from there. 0 on success.
+export fn v3_init(replica: u16, cap: u32) i32 {
+    // Tear down any open batch first, so an invalid call cannot orphan one.
+    if (batch_on) {
+        if (doc) |d| d.abortBatch(&batch);
+    }
+    batch_on = false;
+    last_cursor = 0;
+    _ = batch_arena.reset(.retain_capacity);
+    if (replica == 0) return E_INVALID;
+    if (doc) |d| {
+        d.deinit();
+        counting.allocator().destroy(d);
+        doc = null;
+    }
+    // Re-init drops the previous call arena rather than leaking its chunks.
+    arena.deinit();
+    arena = std.heap.ArenaAllocator.init(counting.allocator());
+    const d = counting.allocator().create(Doc) catch return E_OOM;
+    d.* = Doc.init(counting.allocator(), replica, cap) catch {
+        counting.allocator().destroy(d);
+        return E_OOM;
+    };
+    doc = d;
+    out_len = 0;
+    return 0;
+}
+
+export fn v3_deinit() void {
+    if (batch_on) {
+        if (doc) |d| d.abortBatch(&batch);
+    }
+    batch_on = false;
+    last_cursor = 0;
+    _ = batch_arena.reset(.retain_capacity);
+    if (doc) |d| {
+        d.deinit();
+        counting.allocator().destroy(d);
+        doc = null;
+    }
+    arena.deinit();
+    arena = std.heap.ArenaAllocator.init(counting.allocator());
+    out_len = 0;
+}
+
+/// Reserve room for `chars` **additional** characters (the doc sizes to
+/// `len + chars + 1`), for a large paste or a load that knows its size.
+export fn v3_reserve(chars: u32) i32 {
+    const d = doc orelse return E_STATE;
+    d.reserveSlots(chars) catch |e| return status(e);
+    return 0;
+}
+
+/// Live bytes held by the document (not the static buffers).
+export fn v3_used_bytes() u32 {
+    return @intCast(counting.live);
+}
+
+export fn v3_vis_len() u32 {
+    const d = doc orelse return 0;
+    return d.visibleLength();
+}
+
+export fn v3_total_len() u32 {
+    const d = doc orelse return 0;
+    return d.totalLength();
+}
+
+// ── apply / unapply ────────────────────────────────────────────────────────
+
+/// Decode the concatenated frames in `in_buf[0..len]` into ops that borrow the
+/// buffer (insert text) or the call arena (target lists).
+fn decodePayload(a: std.mem.Allocator, bytes: []const u8) ![]Op {
+    var count: usize = 0;
+    var off: usize = 0;
+    while (off < bytes.len) {
+        off += try codec.frameLen(bytes[off..]);
+        count += 1;
+    }
+    // A frame is at least its 64-byte header, so this is the most the buffer
+    // can hold. Anything larger is malformed, not "too many ops to chunk".
+    if (count == 0 or count > in_cap / 64) return error.TooManyOps;
+
+    const ops = try a.alloc(Op, count);
+    off = 0;
+    for (ops) |*slot| {
+        const frame_len = try codec.frameLen(bytes[off..]);
+        const view = try codec.decode(bytes[off .. off + frame_len]);
+        off += frame_len;
+
+        var deps: [doc_mod.MAX_DEPS]EventId = undefined;
+        for (0..view.depsLen()) |i| deps[i] = view.depsAt(i);
+
+        switch (view.kind) {
+            .insert => {
+                var op = doc_mod.InsertOp{
+                    .id = view.id,
+                    .rank = view.rank,
+                    .anchor = view.anchor,
+                    .text = view.text,
+                };
+                @memcpy(op.deps[0..view.depsLen()], deps[0..view.depsLen()]);
+                op.deps_len = @intCast(view.depsLen());
+                slot.* = .{ .insert = op };
+            },
+            .hide, .show => {
+                const targets = try a.alloc(Target, view.targetsCount());
+                for (targets, 0..) |*t, i| t.* = view.targetAt(i);
+                var op = doc_mod.VisOp{
+                    .id = view.id,
+                    .rank = view.rank,
+                    .targets = targets,
+                };
+                @memcpy(op.deps[0..view.depsLen()], deps[0..view.depsLen()]);
+                op.deps_len = @intCast(view.depsLen());
+                slot.* = if (view.kind == .hide) .{ .hide = op } else .{ .show = op };
+            },
+        }
+    }
+    return ops;
+}
+
+/// Start a local-edit batch. Positions passed to `v3_insert`/`v3_hide` are
+/// pre-edit coordinates, exactly what the shell's diff emits.
+export fn v3_begin_batch() i32 {
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    _ = batch_arena.reset(.retain_capacity);
+    d.beginBatch(&batch);
+    batch_on = true;
+    return 0;
+}
+
+/// Drop the batch. Nothing was applied, so there is nothing to unwind.
+export fn v3_abort_batch() void {
+    if (batch_on) {
+        if (doc) |d| d.abortBatch(&batch);
+    }
+    batch_on = false;
+    _ = batch_arena.reset(.retain_capacity);
+}
+
+/// Apply the batch as one MultiOp and write the concatenated frames to
+/// `out_buf`. Returns the payload byte length (0 if the batch is empty) or a
+/// negative status; on failure `apply` has rolled the document back.
+export fn v3_commit_batch() i32 {
+    const d = doc orelse return E_STATE;
+    if (!batch_on) return E_STATE;
+    batch_on = false;
+    defer _ = batch_arena.reset(.retain_capacity);
+    if (batch.ops().len == 0) {
+        d.abortBatch(&batch);
+        out_len = 0;
+        return 0;
+    }
+
+    // Encode before commit: commit consumes the batch.
+    _ = arena.reset(.retain_capacity);
+    var total: usize = 0;
+    for (batch.ops()) |op| {
+        const bytes = codec.encode(arena.allocator(), op) catch {
+            d.abortBatch(&batch);
+            return E_OOM;
+        };
+        if (total + bytes.len > out_cap) {
+            d.abortBatch(&batch);
+            return E_OVERFLOW;
+        }
+        @memcpy(out_buf[total..][0..bytes.len], bytes);
+        total += bytes.len;
+    }
+
+    // batchCommit rolls back and aborts on failure, and commits + aborts on success.
+    _ = d.commitBatch(&batch) catch |e| return status(e);
+    out_len = @intCast(total);
+    return @intCast(total);
+}
+
+/// Apply one payload (frames concatenated in serialized order) as one unit.
+/// Returns the number of events applied (already-applied ops are skipped), or a
+/// negative status. On any error the payload is not partially applied.
+export fn v3_apply(len: u32) i32 {
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    if (len == 0 or len > in_cap) return E_INVALID;
+    _ = arena.reset(.retain_capacity);
+    const ops = decodePayload(arena.allocator(), in_buf[0..len]) catch return E_INVALID;
+    const applied = d.apply(MultiOp.init(ops)) catch |e| return status(e);
+    return @intCast(applied);
+}
+
+/// Un-apply the last `n` events. Returns the number actually removed, or a
+/// negative status when the log does not hold that many (a partial unwind would
+/// desync the caller).
+export fn v3_unapply(n: u32) i32 {
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    if (n > d.appliedCount()) return E_BAD_UNWIND;
+    const removed = d.unapply(n) catch |e| return status(e);
+    return @intCast(removed);
+}
+
+/// Cursor from the last v3_undo / v3_redo (packed id; 0 = none).
+export fn v3_cursor() u64 {
+    return last_cursor;
+}
+
+fn emitStep(step: *Doc.Step) i32 {
+    _ = arena.reset(.retain_capacity);
+    var total: usize = 0;
+    for (step.ops) |op| {
+        const bytes = codec.encode(arena.allocator(), op) catch return E_OOM;
+        if (total + bytes.len > out_cap) return E_OVERFLOW;
+        @memcpy(out_buf[total..][0..bytes.len], bytes);
+        total += bytes.len;
+    }
+    out_len = @intCast(total);
+    last_cursor = if (step.cursor) |c| packId(c) else 0;
+    return @intCast(total);
+}
+
+/// Undo the newest op of this replica below `cursor` (0 = from the top), as a
+/// fresh compensating op. Writes its frame to `out_buf`; returns the frame
+/// length, 0 when there is nothing to undo, or a negative status (an unknown
+/// cursor is E_UNKNOWN_ID).
+export fn v3_undo(cursor: u64) i32 {
+    last_cursor = 0;
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    var cur: ?EventId = null;
+    if (cursor != 0) cur = unpackId(cursor) orelse return E_INVALID;
+    var step = (d.undoOp(cur) catch |e| return status(e)) orelse {
+        last_cursor = 0;
+        out_len = 0;
+        return 0;
+    };
+    defer d.freeStep(&step);
+    return emitStep(&step);
+}
+
+/// Redo the op named by `cursor` as a fresh op. 0 when cursor is 0 or there is
+/// nothing to redo.
+export fn v3_redo(cursor: u64) i32 {
+    last_cursor = 0;
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    if (cursor == 0) {
+        last_cursor = 0;
+        out_len = 0;
+        return 0;
+    }
+    const cur = unpackId(cursor) orelse return E_INVALID;
+    var step = (d.redoOp(cur) catch |e| return status(e)) orelse {
+        last_cursor = 0;
+        out_len = 0;
+        return 0;
+    };
+    defer d.freeStep(&step);
+    return emitStep(&step);
+}
+
+// ── local edits ────────────────────────────────────────────────────────────
+
+/// Encode `op` into `out_buf`. The caller owns the arena: `op` may point into
+/// it (a hide's target list), so this must not reset it — doing so let the
+/// encoder allocate over the targets it was about to read.
+fn emit(op: Op) i32 {
+    const bytes = codec.encode(arena.allocator(), op) catch return E_OOM;
+    if (bytes.len > out_cap) return E_OVERFLOW;
+    @memcpy(out_buf[0..bytes.len], bytes);
+    out_len = @intCast(bytes.len);
+    return @intCast(bytes.len);
+}
+
+/// Insert `chars` UTF-16 code units (little-endian, at most `in_cap`) at
+/// visible index `at`. Inside a batch this only adds the op to the batch and
+/// returns 1 (nothing is applied, nothing lands in `out_buf`); outside a batch
+/// it applies immediately, writes the encoded frame to `out_buf`, and returns
+/// the frame length.
+export fn v3_insert(at: u32, buf_off: u32, byte_len: u32) i32 {
+    const d = doc orelse return E_STATE;
+    if (byte_len == 0 or byte_len % 2 != 0 or buf_off % 2 != 0) return E_INVALID;
+    if (@as(u64, buf_off) + byte_len > in_cap) return E_INVALID;
+    // buf_off is validated even, and in_buf is 8-aligned.
+    const ptr: [*]align(2) const u16 = @ptrCast(@alignCast(&in_buf[buf_off]));
+    const text = ptr[0 .. byte_len / 2];
+    if (batch_on) {
+        // Copied into the batch arena: `in_buf` is reused by the next call in
+        // the batch.
+        const owned = batch_arena.allocator().dupe(u16, text) catch return E_OOM;
+        _ = d.insert(&batch, at, owned) catch |e| return status(e);
+        return 1;
+    }
+    _ = arena.reset(.retain_capacity);
+    const op = d.localInsert(at, text) catch |e| return status(e);
+    return emit(.{ .insert = op });
+}
+
+/// Hide `len` visible characters starting at visible index `at`. Inside a batch
+/// this only adds the op (returns 1); outside a batch it applies immediately
+/// and writes the frame to `out_buf`.
+export fn v3_hide(at: u32, len: u32) i32 {
+    const d = doc orelse return E_STATE;
+    if (len == 0) return E_INVALID;
+    const cap: usize = @min(@as(usize, len), 65536);
+    if (batch_on) {
+        const buf = batch_arena.allocator().alloc(Target, cap) catch return E_OOM;
+        _ = d.hide(&batch, at, len, buf) catch |e| return status(e);
+        return 1;
+    }
+    _ = arena.reset(.retain_capacity);
+    const targets = arena.allocator().alloc(Target, cap) catch return E_OOM;
+    const op = d.localHide(at, len, targets) catch |e| return status(e);
+    return emit(.{ .hide = op });
+}
+
+/// Show targets listed in `in_buf`: u32 count, then `count` records of
+/// (u64 packed id, u32 len), little-endian. Inside a batch this only adds the
+/// op (returns 1); outside a batch it applies immediately and writes the frame
+/// to `out_buf`. This is the compensating-op primitive.
+export fn v3_show(len: u32) i32 {
+    const d = doc orelse return E_STATE;
+    if (len < 4 or len > in_cap) return E_INVALID;
+    const count = std.mem.readInt(u32, in_buf[0..4], .little);
+    // u64: on wasm32 `usize` is u32 and `count * 12` can wrap past the guard.
+    if (count == 0 or 4 + @as(u64, count) * 12 > len) return E_INVALID;
+
+    const alloc = if (batch_on) batch_arena.allocator() else blk: {
+        _ = arena.reset(.retain_capacity);
+        break :blk arena.allocator();
+    };
+    const targets = alloc.alloc(Target, count) catch return E_OOM;
+    for (targets, 0..) |*t, i| {
+        const off = 4 + i * 12;
+        const id = std.mem.readInt(u64, in_buf[off..][0..8], .little);
+        const n = std.mem.readInt(u32, in_buf[off + 8 ..][0..4], .little);
+        const parsed = unpackId(id) orelse return E_INVALID;
+        t.* = .{ .id = parsed, .len = n };
+    }
+    if (batch_on) {
+        _ = d.show(&batch, targets) catch |e| return status(e);
+        return 1;
+    }
+    const op = d.localShow(targets) catch |e| return status(e);
+    return emit(.{ .show = op });
+}
+
+// ── render ─────────────────────────────────────────────────────────────────
+
+export fn v3_render() i32 {
+    const d = doc orelse return E_STATE;
+    _ = arena.reset(.retain_capacity);
+    const text = d.renderAlloc(arena.allocator()) catch return E_OOM;
+    if (text.len * 2 > out_cap) return E_OVERFLOW;
+    const bytes = std.mem.sliceAsBytes(text);
+    @memcpy(out_buf[0..bytes.len], bytes);
+    out_len = @intCast(bytes.len);
+    return @intCast(bytes.len);
+}
+
+export fn v3_render_range(start: u64, end: u64) i32 {
+    const d = doc orelse return E_STATE;
+    const s = unpackId(start) orelse return E_INVALID;
+    const e = unpackId(end) orelse return E_INVALID;
+    _ = arena.reset(.retain_capacity);
+    const text = d.renderRangeAlloc(arena.allocator(), s, e) catch |err| return status(err);
+    if (text.len * 2 > out_cap) return E_OVERFLOW;
+    const bytes = std.mem.sliceAsBytes(text);
+    @memcpy(out_buf[0..bytes.len], bytes);
+    out_len = @intCast(bytes.len);
+    return @intCast(bytes.len);
+}
+
+// ── queries ────────────────────────────────────────────────────────────────
+
+export fn v3_id_at(vis_ix: u32) u64 {
+    const d = doc orelse return 0;
+    const id = d.idAt(vis_ix) orelse return 0;
+    return packId(id);
+}
+
+/// Visible index of a packed id, or -1 when it is hidden or unknown.
+export fn v3_vis_ix(id: u64) i32 {
+    const d = doc orelse return -1;
+    const parsed = unpackId(id) orelse return -1;
+    const ix = d.visIndexOf(parsed) orelse return -1;
+    return @intCast(ix);
+}
+
+export fn v3_prev_vis(id: u64) u64 {
+    const d = doc orelse return 0;
+    const parsed = unpackId(id) orelse return 0;
+    const p = d.prevVisibleId(parsed) orelse return 0;
+    return packId(p);
+}
+
+export fn v3_next_vis(id: u64) u64 {
+    const d = doc orelse return 0;
+    const parsed = unpackId(id) orelse return 0;
+    const n = d.nextVisibleId(parsed) orelse return 0;
+    return packId(n);
+}
+
+/// Bounds of the payload in `in_buf[0..len]`: two u32 (min, max) in `out_buf`,
+/// return 8. Valid before the payload is applied, which is how the JS layer
+/// picks a DOM region to re-render.
+export fn v3_op_bounds(len: u32) i32 {
+    const d = doc orelse return E_STATE;
+    if (len == 0 or len > in_cap) return E_INVALID;
+    _ = arena.reset(.retain_capacity);
+    const ops = decodePayload(arena.allocator(), in_buf[0..len]) catch return E_INVALID;
+
+    var min: u32 = std.math.maxInt(u32);
+    var max: u32 = 0;
+    for (ops) |*op| {
+        const b = d.opVisBounds(op) catch |e| return status(e);
+        if (b.min < min) min = b.min;
+        if (b.max > max) max = b.max;
+    }
+    std.mem.writeInt(u32, out_buf[0..4], min, .little);
+    std.mem.writeInt(u32, out_buf[4..8], max, .little);
+    out_len = 8;
+    return 8;
+}
+
+// ── native tests: the same exports the browser calls ───────────────────────
+
+const testing = std.testing;
+
+fn writeText(text: []const u16) void {
+    const bytes = std.mem.sliceAsBytes(text);
+    @memcpy(in_buf[0..bytes.len], bytes);
+}
+
+fn readOut(allocator: std.mem.Allocator) ![]u16 {
+    const bytes = try allocator.dupe(u8, out_buf[0..out_len]);
+    defer allocator.free(bytes);
+    const units = try allocator.alloc(u16, bytes.len / 2);
+    @memcpy(std.mem.sliceAsBytes(units), bytes);
+    return units;
+}
+
+test "abi: init, insert, render, apply from another replica" {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+
+    writeText(&[_]u16{ 'h', 'e', 'y' });
+    const frame_len = v3_insert(0, 0, 6);
+    try testing.expect(frame_len > 0);
+    try testing.expectEqual(@as(u32, 3), v3_vis_len());
+    // Capture the frame before anything else writes out_buf.
+    const frame = try a.dupe(u8, out_buf[0..@intCast(frame_len)]);
+    defer a.free(frame);
+
+    const rendered = v3_render();
+    try testing.expect(rendered > 0);
+    const text = try readOut(a);
+    defer a.free(text);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'h', 'e', 'y' }, text);
+
+    // The frame this replica emitted must apply to a fresh one.
+    v3_deinit();
+    try testing.expectEqual(@as(i32, 0), v3_init(2, 64));
+    @memcpy(in_buf[0..frame.len], frame);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(frame.len)));
+    try testing.expectEqual(@as(u32, 3), v3_vis_len());
+    try testing.expectEqual(@as(i32, 6), v3_render());
+
+    // Id helpers round-trip through the packed u64.
+    const id = v3_id_at(0);
+    try testing.expect(id != 0);
+    try testing.expectEqual(@as(i32, 0), v3_vis_ix(id));
+    try testing.expectEqual(@as(u64, 0), v3_prev_vis(id));
+    try testing.expect(v3_next_vis(id) != 0);
+}
+
+test "abi: a payload with a missing dep applies nothing" {
+    var op = doc_mod.InsertOp{
+        .id = .{ .replica = 9, .seq = 1 },
+        .rank = 1,
+        .anchor = null,
+        .text = &[_]u16{'z'},
+    };
+    op.deps[0] = .{ .replica = 7, .seq = 7 }; // never applied
+    op.deps_len = 1;
+
+    // Encode with a local arena: the module's arena is reset by v3_init.
+    var local = std.heap.ArenaAllocator.init(testing.allocator);
+    defer local.deinit();
+    const frame = try codec.encode(local.allocator(), .{ .insert = op });
+
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+    @memcpy(in_buf[0..frame.len], frame);
+    try testing.expectEqual(E_MISSING_DEP, v3_apply(@intCast(frame.len)));
+    try testing.expectEqual(@as(u32, 0), v3_total_len());
+}
+
+test "abi: hide emits a frame and unapply refuses more than the log holds" {
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+
+    writeText(&[_]u16{ 'a', 'b', 'c' });
+    try testing.expect(v3_insert(0, 0, 6) > 0);
+
+    const hide_len = v3_hide(1, 1);
+    try testing.expect(hide_len > 0);
+    try testing.expectEqual(@as(u32, 2), v3_vis_len());
+
+    // The hidden frame decodes as a hide op.
+    const view = try codec.decode(out_buf[0..@intCast(hide_len)]);
+    try testing.expectEqual(codec.Kind.hide, view.kind);
+
+    // Unapply exactly the hide, then the insert.
+    try testing.expectEqual(@as(i32, 1), v3_unapply(1));
+    try testing.expectEqual(@as(u32, 3), v3_vis_len());
+    try testing.expectEqual(@as(i32, 1), v3_unapply(1));
+    try testing.expectEqual(@as(u32, 0), v3_vis_len());
+    try testing.expectEqual(E_BAD_UNWIND, v3_unapply(1));
+}
+
+test "abi: show, ranged render, op bounds and the counters" {
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+
+    writeText(&[_]u16{ 'a', 'b', 'c' });
+    try testing.expect(v3_insert(0, 0, 6) > 0);
+    const before = v3_used_bytes();
+    try testing.expect(before > 0);
+
+    const b_id = packId(.{ .replica = 1, .seq = 2 });
+    try testing.expectEqual(@as(i32, 1), v3_vis_ix(b_id));
+
+    // Ranged render is inclusive; the endpoints are packed ids.
+    const a_id = packId(.{ .replica = 1, .seq = 1 });
+    const c_id = packId(.{ .replica = 1, .seq = 3 });
+    const ranged = v3_render_range(a_id, c_id);
+    try testing.expectEqual(@as(i32, 6), ranged);
+    const text = try readOut(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'a', 'b', 'c' }, text);
+
+    // Bounds of a hide payload, before it is applied, name the target.
+    _ = arena.reset(.retain_capacity);
+    var hide = doc_mod.VisOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 99,
+        .targets = &[_]Target{.{ .id = .{ .replica = 1, .seq = 2 }, .len = 1 }},
+    };
+    hide.deps[0] = .{ .replica = 1, .seq = 1 };
+    hide.deps_len = 1;
+    const hide_frame = try codec.encode(arena.allocator(), .{ .hide = hide });
+    @memcpy(in_buf[0..hide_frame.len], hide_frame);
+    try testing.expectEqual(@as(i32, 8), v3_op_bounds(@intCast(hide_frame.len)));
+    // Bracketed by visible neighbours ("a" and "c"): 0..2.
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, out_buf[0..4], .little));
+    try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, out_buf[4..8], .little));
+
+    // A crafted target length is rejected, not turned into a slot index.
+    hide.targets = &[_]Target{.{ .id = .{ .replica = 1, .seq = 2 }, .len = 0xffffffff }};
+    const bad = try codec.encode(arena.allocator(), .{ .hide = hide });
+    @memcpy(in_buf[0..bad.len], bad);
+    try testing.expectEqual(E_INVALID, v3_op_bounds(@intCast(bad.len)));
+
+    // The show path: hide then show re-reveals.
+    const hide_len = v3_hide(1, 1);
+    try testing.expect(hide_len > 0);
+    try testing.expectEqual(@as(u32, 2), v3_vis_len());
+
+    var show_body: [16]u8 = undefined;
+    std.mem.writeInt(u32, show_body[0..4], 1, .little);
+    std.mem.writeInt(u64, show_body[4..12], b_id, .little);
+    std.mem.writeInt(u32, show_body[12..16], 1, .little);
+    @memcpy(in_buf[0..16], &show_body);
+    try testing.expect(v3_show(16) > 0);
+    try testing.expectEqual(@as(u32, 3), v3_vis_len());
+
+    try testing.expect(v3_reserve(1000) == 0);
+    try testing.expectEqual(@as(u32, 3), v3_total_len());
+    try testing.expect(v3_used_bytes() >= before);
+}
+
+test "abi: a batch defers apply, commits as one payload, aborts free" {
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+    writeText(&[_]u16{ 'a', 'b', 'c', 'd', 'e', 'f' });
+    const base_len = v3_insert(0, 0, 12);
+    try testing.expect(base_len > 0);
+    // Keep the first frame: a peer needs it before the batch payload.
+    const base_frame = try testing.allocator.dupe(u8, out_buf[0..@intCast(base_len)]);
+    defer testing.allocator.free(base_frame);
+    try testing.expectEqual(@as(i32, 12), v3_render());
+
+    // Begin: insert "XY" at 1 and hide old index 2 ('c') — pre-edit coordinates.
+    try testing.expectEqual(@as(i32, 0), v3_begin_batch());
+    writeText(&[_]u16{ 'X', 'Y' });
+    try testing.expectEqual(@as(i32, 1), v3_insert(1, 0, 4));
+    try testing.expectEqual(@as(i32, 1), v3_hide(2, 1));
+
+    // Nothing applied yet; apply is refused while a batch is open.
+    try testing.expectEqual(@as(i32, 12), v3_render());
+    try testing.expectEqual(E_STATE, v3_apply(4));
+
+    // Abort discards it: the doc never moved.
+    v3_abort_batch();
+    try testing.expectEqual(@as(i32, 12), v3_render());
+
+    // Redo the batch and commit: one payload, applied as one unit.
+    try testing.expectEqual(@as(i32, 0), v3_begin_batch());
+    writeText(&[_]u16{ 'X', 'Y' });
+    try testing.expectEqual(@as(i32, 1), v3_insert(1, 0, 4));
+    try testing.expectEqual(@as(i32, 1), v3_hide(2, 1));
+    const payload_len = v3_commit_batch();
+    try testing.expect(payload_len > 0);
+    // Copy before render overwrites out_buf.
+    const payload = try testing.allocator.dupe(u8, out_buf[0..@intCast(payload_len)]);
+    defer testing.allocator.free(payload);
+    const rendered = v3_render();
+    try testing.expectEqual(@as(i32, 14), rendered); // "aXYbdef"
+    const text = try readOut(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'a', 'X', 'Y', 'b', 'd', 'e', 'f' }, text);
+
+    // The payload is one unit: a fresh replica applies it as one, and
+    // redelivery is a no-op.
+    v3_deinit();
+    try testing.expectEqual(@as(i32, 0), v3_init(2, 64));
+    @memcpy(in_buf[0..base_frame.len], base_frame);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(base_frame.len)));
+    @memcpy(in_buf[0..payload.len], payload);
+    try testing.expectEqual(@as(i32, 2), v3_apply(@intCast(payload.len)));
+    try testing.expectEqual(@as(i32, 14), v3_render());
+    @memcpy(in_buf[0..payload.len], payload);
+    try testing.expectEqual(@as(i32, 0), v3_apply(@intCast(payload.len)));
+}
+
+test "abi: undo and redo emit compensating frames; bottom and unknown cursor" {
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+    writeText(&[_]u16{ 'a', 'b', 'c' });
+    try testing.expect(v3_insert(0, 0, 6) > 0);
+    try testing.expectEqual(@as(i32, 6), v3_render());
+
+    // Undo from the top emits a hide frame; the doc is unchanged until the
+    // caller applies it (the shell's applyOp computes render bounds pre-undo).
+    const undo_len = v3_undo(0);
+    try testing.expect(undo_len > 0);
+    const undo_cursor = v3_cursor();
+    try testing.expect(undo_cursor != 0);
+    const undo_frame = try testing.allocator.dupe(u8, out_buf[0..@intCast(undo_len)]);
+    defer testing.allocator.free(undo_frame);
+    try testing.expectEqual(@as(i32, 6), v3_render());
+    @memcpy(in_buf[0..undo_frame.len], undo_frame);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(undo_frame.len)));
+    try testing.expectEqual(@as(i32, 0), v3_render());
+
+    // Nothing below the undone op: cursor names the undone op itself.
+    try testing.expectEqual(@as(i32, 0), v3_undo(undo_cursor));
+
+    // Redo emits a show frame; applying it restores the text.
+    const redo_len = v3_redo(undo_cursor);
+    try testing.expect(redo_len > 0);
+    const redo_frame = try testing.allocator.dupe(u8, out_buf[0..@intCast(redo_len)]);
+    defer testing.allocator.free(redo_frame);
+    try testing.expectEqual(@as(i32, 0), v3_render());
+    @memcpy(in_buf[0..redo_frame.len], redo_frame);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(redo_frame.len)));
+    try testing.expectEqual(@as(i32, 6), v3_render());
+
+    // Unknown cursor is an error, not "nothing to undo".
+    try testing.expectEqual(E_UNKNOWN_ID, v3_undo(packId(.{ .replica = 9, .seq = 9 })));
+    try testing.expectEqual(E_UNKNOWN_ID, v3_redo(packId(.{ .replica = 9, .seq = 9 })));
+    // Redo with no cursor is nothing to redo.
+    try testing.expectEqual(@as(i32, 0), v3_redo(0));
+}
+
+test "abi: out-of-order apply returns E_OUT_OF_ORDER and leaves the doc intact" {
+    var op1 = doc_mod.InsertOp{
+        .id = .{ .replica = 1, .seq = 1 },
+        .rank = 1,
+        .anchor = null,
+        .text = &[_]u16{'a'},
+    };
+    op1.deps_len = 0;
+    var op2 = doc_mod.InsertOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 1,
+        .anchor = null,
+        .text = &[_]u16{'b'},
+    };
+    op2.deps_len = 0;
+
+    var local = std.heap.ArenaAllocator.init(testing.allocator);
+    defer local.deinit();
+    const f1 = try codec.encode(local.allocator(), .{ .insert = op1 });
+    const f2 = try codec.encode(local.allocator(), .{ .insert = op2 });
+
+    try testing.expectEqual(@as(i32, 0), v3_init(9, 64));
+    defer v3_deinit();
+
+    // Higher key (replica 2) first; then the lower-key replica-1 op must be
+    // refused as out of order, leaving the fold untouched.
+    @memcpy(in_buf[0..f2.len], f2);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(f2.len)));
+    const before = v3_used_bytes();
+    @memcpy(in_buf[0..f1.len], f1);
+    try testing.expectEqual(E_OUT_OF_ORDER, v3_apply(@intCast(f1.len)));
+    try testing.expectEqual(@as(u32, 1), v3_total_len());
+    try testing.expectEqual(before, v3_used_bytes());
+
+    // Driver path: unwind the suffix, replay in canonical order.
+    try testing.expectEqual(@as(i32, 1), v3_unapply(1));
+    @memcpy(in_buf[0..f1.len], f1);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(f1.len)));
+    @memcpy(in_buf[0..f2.len], f2);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(f2.len)));
+    try testing.expectEqual(@as(u32, 2), v3_total_len());
+    try testing.expectEqual(@as(i32, 4), v3_render());
+    const text = try readOut(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'b', 'a' }, text);
+}
