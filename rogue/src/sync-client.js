@@ -108,6 +108,7 @@ function frameVariable(disc, payload) {
  *   onProgress?: (progress: number) => void,
  *   onCommentChanged?: (info: { comment_id: string, op: string }) => void,
  *   onSuggestionChanged?: (info: { suggestion_id: string, op: string }) => void,
+ *   onPresence?: (msg: { user_id?: string, cursor?: { start_id: string, end_id: string }, pointer?: { x: number, y: number }, visible?: boolean }) => void,
  *   onDocDeleted?: (docId: string) => void,
  *   onLimit?: (info: { kind: string, level: 'warning' | 'exceeded', limit: number, used: number }) => void,
  *   onRejections?: (gids: string[]) => void,
@@ -117,6 +118,7 @@ function frameVariable(disc, payload) {
  * @typedef {{
  *   send: (payload: Uint8Array) => void,
  *   reject: (gid: string) => void,
+ *   sendPresence: (payload: { cursor?: { start_id: string, end_id: string }, pointer?: { x: number, y: number }, visible?: boolean }) => void,
  *   sendDelete: () => void,
  *   destroy: () => void,
  *   isReady: () => boolean,
@@ -132,7 +134,7 @@ const WS_PROTOCOL = 'rogue.jwt'
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onDocDeleted, onRejections, onLimit, persist = true }) {
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, persist = true }) {
   /** @type {WebSocket | null} */
   let ws = null
   let retryDelay = 1000
@@ -586,6 +588,17 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
           // the thread list — the envelope only signals *that* something changed.
           onCommentChanged?.({ comment_id: msg.comment_id, op: msg.op })
         }
+        if (msg?.type === 'presence') {
+          // Ephemeral position for another member of the doc. Never stored, and
+          // absent unless the host enabled presence. A host callback that throws
+          // must not abort the message loop.
+          try {
+            onPresence?.(msg)
+          } catch (err) {
+            console.error('[sync-client] presence handler failed:', err)
+          }
+          return
+        }
         if (msg?.type === 'suggestion_changed') {
           // A suggestion changed server-side (REST). Same signal-and-refetch
           // pattern as comments.
@@ -740,6 +753,13 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     ws.send(/** @type {BufferSource} */ (frameVariable(DISC_JSON_ENVELOPE, payload)))
   }
 
+  /** Send ephemeral presence (cursor/pointer). Best-effort: a no-op offline. */
+  function sendPresence(/** @type {{ cursor?: { start_id: string, end_id: string }, pointer?: { x: number, y: number }, visible?: boolean }} */ payload) {
+    if (!ws || ws.readyState !== 1) return
+    const body = new TextEncoder().encode(JSON.stringify({ type: 'presence', ...payload }))
+    ws.send(/** @type {BufferSource} */ (frameVariable(DISC_JSON_ENVELOPE, body)))
+  }
+
   function sendDelete() {
     const payload = new TextEncoder().encode('{"type":"delete_doc"}')
     ws?.send(/** @type {BufferSource} */ (frameVariable(DISC_JSON_ENVELOPE, payload)))
@@ -851,6 +871,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   return {
     send,
     reject,
+    sendPresence,
     sendDelete,
     destroy,
     isReady: () => ready,

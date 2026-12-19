@@ -33,6 +33,7 @@
  *   sizeWarn?: { ops?: number, opBytes?: number, crdtBytes?: number },
  *   onSizeWarning?: (stats: import('./sync.js').NodeStats, key: 'ops' | 'opBytes' | 'crdtBytes') => void,
  *   onError?: (error: import('./crdt_error.js').CrdtError) => void,
+ *   presence?: boolean,
  *   onDocDeleted?: (docId: string) => void,
  *   onLimit?: (info: { kind: string, level: 'warning' | 'exceeded', limit: number, used: number }) => void,
  *   comments?: {
@@ -50,12 +51,16 @@
  * engine node and (if enabled) the comments/suggestions APIs.
  *
  * @param {EditorSessionOptions} options
- * @returns {Promise<{ node: import('./sync.js').RogueNode, comments: import('./comments.js').Comments | null, suggestions: import('./suggestions.js').Suggestions | null, deleteDoc: () => void, pendingCount: () => Promise<number> }>}
+ * @returns {Promise<{ node: import('./sync.js').RogueNode, comments: import('./comments.js').Comments | null, suggestions: import('./suggestions.js').Suggestions | null, presence: { subscribe: (fn: (peers: import('./presence.js').Peer[]) => void) => () => void, destroy: () => void } | null, deleteDoc: () => void, pendingCount: () => Promise<number> }>}
  */
-export function createEditorSession({ element, doc, win, serializeNode, omitNode, unwrapNode, opaqueNode, setMode, getCollapsedSelection, getSelectionRange, onClick, paste, wsUrl, docId, getToken, isNewDoc, readOnly, onStatus, onProgress, onReady, onCommit, onOpTooLarge, onDocTooLarge, onBadEdit, onSyncStart, sizeWarn, onSizeWarning, onError, onDocDeleted, onLimit, comments: commentsOpt, suggestions: suggestionsOpt, }: EditorSessionOptions): Promise<{
+export function createEditorSession({ element, doc, win, serializeNode, omitNode, unwrapNode, opaqueNode, setMode, getCollapsedSelection, getSelectionRange, onClick, paste, wsUrl, docId, getToken, isNewDoc, readOnly, onStatus, onProgress, onReady, onCommit, onOpTooLarge, onDocTooLarge, onBadEdit, onSyncStart, sizeWarn, onSizeWarning, onError, onDocDeleted, onLimit, presence: presenceOpt, comments: commentsOpt, suggestions: suggestionsOpt, }: EditorSessionOptions): Promise<{
     node: import("./sync.js").RogueNode;
     comments: import("./comments.js").Comments | null;
     suggestions: import("./suggestions.js").Suggestions | null;
+    presence: {
+        subscribe: (fn: (peers: import("./presence.js").Peer[]) => void) => () => void;
+        destroy: () => void;
+    } | null;
     deleteDoc: () => void;
     pendingCount: () => Promise<number>;
 }>;
@@ -103,6 +108,7 @@ export type EditorSessionOptions = EditorSurface & {
     };
     onSizeWarning?: (stats: import("./sync.js").NodeStats, key: "ops" | "opBytes" | "crdtBytes") => void;
     onError?: (error: import("./crdt_error.js").CrdtError) => void;
+    presence?: boolean;
     onDocDeleted?: (docId: string) => void;
     onLimit?: (info: {
         kind: string;
