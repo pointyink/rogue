@@ -168,20 +168,29 @@ fn keyCompare(ra: u32, rep_a: u16, sa: u32, rb: u32, rep_b: u16, sb: u32) std.ma
 }
 
 /// A unit is one event-graph node: all its ops come from one replica, share one
-/// rank, and their dense seqs are non-decreasing (equal only for a same-id
-/// duplicate). Anything else is a malformed multi-op, not an ordering event.
+/// rank, and consume dense contiguous seqs — an insert run takes
+/// `seq..seq+len-1`, a hide/show takes one seq, and the next op starts exactly
+/// at the previous consumed end. Duplicate frames inside a unit are malformed;
+/// at-least-once redelivery is handled at the payload/prefix level by skipping
+/// already-applied ops.
 fn validateUnitShape(ops: []const Op) !void {
     if (ops.len <= 1) return;
     const first = ops[0];
     const rank = first.rank();
     const rep = first.id().replica;
-    var prev_seq = first.id().seq;
+    var prev_end: u64 = @as(u64, first.id().seq) + switch (first) {
+        .insert => |o| @as(u64, o.text.len),
+        .hide, .show => 1,
+    };
     var i: usize = 1;
     while (i < ops.len) : (i += 1) {
         const op = &ops[i];
         if (op.rank() != rank or op.id().replica != rep) return error.InvalidOp;
-        if (op.id().seq < prev_seq) return error.InvalidOp;
-        prev_seq = op.id().seq;
+        if (@as(u64, op.id().seq) != prev_end) return error.InvalidOp;
+        prev_end = @as(u64, op.id().seq) + switch (op.*) {
+            .insert => |o| @as(u64, o.text.len),
+            .hide, .show => 1,
+        };
     }
 }
 
@@ -1017,6 +1026,8 @@ pub const Doc = struct {
     /// replica to be this doc's replica and seq to equal `next_seq`, so ids stay
     /// dense. `MissingAnchor`/`MissingTarget` come back to the preview layer;
     /// nothing is applied on error so a conflicted preview never half-applies.
+    /// The returned op borrows `old`'s text/targets slices; keep `old` alive
+    /// while the returned op is used.
     pub fn replayPreservingId(self: *Doc, old: *const Op) !Op {
         const old_id = old.id();
         if (old_id.replica != self.replica) return error.WrongReplica;
@@ -1038,8 +1049,9 @@ pub const Doc = struct {
     /// one shared fresh rank, then apply it as one unit. This is the rebase
     /// path for multi-op payloads: ids stay dense from the confirmed floor and
     /// the unit keeps its grouping/rank sharing. Returns an owned op slice
-    /// (caller frees with `allocator.free`); errors leave the doc and next_seq
-    /// untouched.
+    /// (caller frees with `allocator.free`); the ops borrow the text/target
+    /// slices from `old_ops`, so keep `old_ops` alive while they are used;
+    /// errors leave the doc and next_seq untouched.
     pub fn replayUnitPreservingIds(
         self: *Doc,
         allocator: std.mem.Allocator,
@@ -2940,11 +2952,9 @@ test "a batch counts only the events it applied" {
     op.deps[0] = base.id;
     op.deps_len = 1;
 
-    // At-least-once delivery: the duplicate in the same batch is skipped.
-    try std.testing.expectEqual(@as(u32, 1), try doc.apply(MultiOp.init(&.{
-        .{ .insert = op },
-        .{ .insert = op },
-    })));
+    // At-least-once delivery: re-sending the payload reports zero new events.
+    try std.testing.expectEqual(@as(u32, 1), try doc.apply(MultiOp.init(&.{.{ .insert = op }})));
+    try std.testing.expectEqual(@as(u32, 0), try doc.apply(MultiOp.init(&.{.{ .insert = op }})));
     try expectRender(&doc, "ax");
 }
 
@@ -4088,4 +4098,53 @@ test "replayUnitPreservingIds rebases a multi-op unit with one shared rank" {
 
     const after_sandbox = try sandbox.snapshotAlloc(aa);
     try expectSnapshotStateEq(&before_sandbox, &after_sandbox);
+}
+
+test "unit shape rejects seqs inside an insert run or leaving holes" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const base = try doc.localInsert(0, &[_]u16{'a'});
+    var before = try doc.snapshotAlloc(std.testing.allocator);
+    defer before.deinit();
+
+    // Insert occupies seqs 1..3 (len 3); a second op at event seq 2 lands
+    // inside that span and would corrupt the dense id index.
+    var ins = InsertOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 2,
+        .anchor = base.id,
+        .text = &[_]u16{ 'x', 'y', 'z' },
+    };
+    ins.deps[0] = base.id;
+    ins.deps_len = 1;
+    const bad_targets = [_]Target{.{ .id = base.id, .len = 1 }};
+    var hide = VisOp{
+        .id = .{ .replica = 2, .seq = 2 },
+        .rank = 2,
+        .targets = &bad_targets,
+    };
+    hide.deps[0] = ins.id;
+    hide.deps_len = 1;
+    try std.testing.expectError(error.InvalidOp, doc.apply(MultiOp.init(&.{ .{ .insert = ins }, .{ .hide = hide } })));
+    // A duplicate frame inside one unit is malformed too (redelivery is the
+    // whole payload / an applied prefix, not repeated frames).
+    try std.testing.expectError(error.InvalidOp, doc.apply(MultiOp.init(&.{ .{ .insert = ins }, .{ .insert = ins } })));
+
+    // A hole in the unit's seqs (1, then 3 leaving 2 unused) is also invalid:
+    // the space is dense per replica and the hole would be unfillable.
+    var second = InsertOp{
+        .id = .{ .replica = 2, .seq = 3 },
+        .rank = 2,
+        .anchor = base.id,
+        .text = &[_]u16{'z'},
+    };
+    second.deps[0] = ins.id;
+    second.deps_len = 1;
+    try std.testing.expectError(error.InvalidOp, doc.apply(MultiOp.init(&.{ .{ .insert = ins }, .{ .insert = second } })));
+
+    var after = try doc.snapshotAlloc(std.testing.allocator);
+    defer after.deinit();
+    try expectSnapshotEq(&before, &after);
+    try std.testing.expectEqual(@as(u32, 0), doc.slotOf(2, 1));
+    try std.testing.expectEqual(@as(u32, 0), doc.slotOf(2, 2));
 }
