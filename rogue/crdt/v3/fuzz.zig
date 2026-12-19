@@ -690,8 +690,9 @@ fn unitCompare(a: Unit, b: Unit) std.math.Order {
 }
 
 /// Driver for atomic multi-op units: units are ordered by their first event
-/// key (the shell's payload gid); ops inside a unit are already ordered. A
-/// lower-key unit unwinds whole higher-key units, then replays them.
+/// key (the shell's payload gid; all ops in a unit share one rank and seq-ordered
+/// keys form a contiguous block). A lower-key unit unwinds whole higher-key
+/// units, then replays them.
 const UnitDriver = struct {
     allocator: std.mem.Allocator,
     applied: std.ArrayListUnmanaged(Unit) = .empty,
@@ -877,7 +878,7 @@ fn unitNetwork(seed: u64, n_steps: usize) !void {
     try std.testing.expectEqual(docs[0].visibleLength(), docs[1].visibleLength());
 }
 
-test "convergence: multi-op units with overlapping rank ranges (seed sweep)" {
+test "convergence: multi-op units share one rank (seed sweep)" {
     const full = fullSweep();
     const seeds: u64 = if (full) 30 else 12;
     const steps: usize = if (full) 1000 else 220;
