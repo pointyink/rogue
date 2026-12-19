@@ -20,6 +20,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const doc_mod = @import("doc.zig");
 const codec = @import("codec.zig");
+const snapshot_codec = @import("snapshot_codec.zig");
 
 const Doc = doc_mod.Doc;
 const MultiOp = doc_mod.MultiOp;
@@ -43,6 +44,8 @@ pub const E_TOO_MANY_OPS: i32 = -11;
 pub const E_SEQ_OUT_OF_RANGE: i32 = -12;
 pub const E_BAD_UNWIND: i32 = -13;
 pub const E_OUT_OF_ORDER: i32 = -14;
+pub const E_NEED_HISTORY: i32 = -15;
+pub const E_INVALID_HISTORY: i32 = -16;
 
 /// 1 MB of payload (or UTF-16 text) in, 8 MB of render/snapshot out. Both are
 /// static pages of linear memory, so `v3_used_bytes` excludes them, exactly
@@ -137,6 +140,9 @@ fn status(err: anyerror) i32 {
         // A local target buffer that was too small, not a frontier ceiling.
         error.TooManyTargets => E_OVERFLOW,
         error.TooManyOps => E_TOO_MANY_OPS,
+        error.NeedHistory => E_NEED_HISTORY,
+        error.InvalidHistory, error.HistoryAlreadyLoaded => E_INVALID_HISTORY,
+        error.InvalidUnapply => E_BAD_UNWIND,
         else => E_INVALID,
     };
 }
@@ -369,13 +375,70 @@ export fn v3_apply(len: u32) i32 {
 
 /// Un-apply the last `n` events. Returns the number actually removed, or a
 /// negative status when the log does not hold that many (a partial unwind would
-/// desync the caller).
+/// desync the caller). A restored snapshot whose origin history has not been
+/// loaded returns E_NEED_HISTORY for a crossing attempt.
 export fn v3_unapply(n: u32) i32 {
     const d = doc orelse return E_STATE;
     if (batch_on) return E_STATE;
-    if (n > d.appliedCount()) return E_BAD_UNWIND;
+    if (!d.historyPending() and n > d.appliedCount()) return E_BAD_UNWIND;
     const removed = d.unapply(n) catch |e| return status(e);
     return @intCast(removed);
+}
+
+// ── snapshot / restore / history loading ──────────────────────────────────
+
+/// Serialize the full document as an opaque snapshot byte string in `out_buf`.
+/// Returns the byte length, or a negative status.
+export fn v3_snapshot() i32 {
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    var tmp = std.heap.ArenaAllocator.init(counting.allocator());
+    defer tmp.deinit();
+    const snap = d.snapshotAlloc(tmp.allocator()) catch |e| return status(e);
+    const bytes = snapshot_codec.encode(tmp.allocator(), &snap) catch |e| return switch (e) {
+        error.OutOfMemory => E_OOM,
+        error.OutOfRange => E_OVERFLOW,
+        else => E_INVALID,
+    };
+    if (bytes.len > out_cap) return E_OVERFLOW;
+    @memcpy(out_buf[0..bytes.len], bytes);
+    out_len = @intCast(bytes.len);
+    return @intCast(bytes.len);
+}
+
+/// Replace the current document with a snapshot decoded from `in_buf[0..len]`,
+/// keeping the initialized replica id. 0 on success, negative status on error;
+/// a failed restore leaves the old document untouched.
+export fn v3_restore(len: u32) i32 {
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    if (len == 0 or len > in_cap) return E_INVALID;
+    var tmp = std.heap.ArenaAllocator.init(counting.allocator());
+    defer tmp.deinit();
+    const snap = snapshot_codec.decode(tmp.allocator(), in_buf[0..len]) catch |e| return switch (e) {
+        error.OutOfMemory => E_OOM,
+        else => E_INVALID,
+    };
+    const fresh = Doc.fromSnapshot(counting.allocator(), &snap, d.replica) catch |e| return status(e);
+    d.deinit();
+    d.* = fresh;
+    last_cursor = 0;
+    _ = arena.reset(.retain_capacity);
+    out_len = 0;
+    return 0;
+}
+
+/// Load the restored snapshot's origin events from the concatenated op frames
+/// in `in_buf[0..len]` so `v3_unapply` can cross the snapshot boundary. Returns
+/// the number of snapshot-origin events loaded, or a negative status.
+export fn v3_load_history(len: u32) i32 {
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    if (len == 0 or len > in_cap) return E_INVALID;
+    _ = arena.reset(.retain_capacity);
+    const ops = decodePayload(arena.allocator(), in_buf[0..len]) catch return E_INVALID;
+    d.loadHistory(ops) catch |e| return status(e);
+    return @intCast(d.appliedCount());
 }
 
 /// Cursor from the last v3_undo / v3_redo (packed id; 0 = none).
@@ -521,6 +584,147 @@ export fn v3_show(len: u32) i32 {
     }
     const op = d.localShow(targets) catch |e| return status(e);
     return emit(.{ .show = op });
+}
+
+// ── historical views ───────────────────────────────────────────────────────
+
+fn writeAddressJson(buf: []u8, addr: *const doc_mod.Address) !usize {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeByte('[');
+    for (addr.entries.items, 0..) |e, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("[{d},{d}]", .{ e.replica, e.seq });
+    }
+    try w.writeByte(']');
+    return w.end;
+}
+
+const AddressParser = struct {
+    bytes: []const u8,
+    i: usize = 0,
+
+    fn skipWs(self: *AddressParser) void {
+        while (self.i < self.bytes.len) : (self.i += 1) {
+            switch (self.bytes[self.i]) {
+                ' ', '\t', '\n', '\r' => {},
+                else => return,
+            }
+        }
+    }
+
+    fn expect(self: *AddressParser, c: u8) !void {
+        self.skipWs();
+        if (self.i >= self.bytes.len or self.bytes[self.i] != c) return error.InvalidFormat;
+        self.i += 1;
+    }
+
+    fn uint(self: *AddressParser, comptime T: type) !T {
+        self.skipWs();
+        const start = self.i;
+        var value: u64 = 0;
+        while (self.i < self.bytes.len) : (self.i += 1) {
+            const c = self.bytes[self.i];
+            if (c < '0' or c > '9') break;
+            value = std.math.mul(u64, value, 10) catch return error.InvalidFormat;
+            value = std.math.add(u64, value, c - '0') catch return error.InvalidFormat;
+        }
+        if (self.i == start or value > std.math.maxInt(T)) return error.InvalidFormat;
+        return @intCast(value);
+    }
+};
+
+fn parseAddress(allocator: std.mem.Allocator, bytes: []const u8) !doc_mod.Address {
+    var addr = doc_mod.Address.init(allocator);
+    errdefer addr.deinit();
+    var p = AddressParser{ .bytes = bytes };
+    try p.expect('[');
+    p.skipWs();
+    if (p.i < bytes.len and bytes[p.i] == ']') {
+        p.i += 1;
+        p.skipWs();
+        if (p.i != bytes.len) return error.InvalidFormat;
+        return addr;
+    }
+    while (true) {
+        try p.expect('[');
+        const rep = try p.uint(u16);
+        try p.expect(',');
+        const seq = try p.uint(u32);
+        try p.expect(']');
+        if (rep == 0 or seq == 0) return error.InvalidFormat;
+        try addr.advance(rep, seq);
+        p.skipWs();
+        if (p.i >= bytes.len) return error.InvalidFormat;
+        if (bytes[p.i] == ',') {
+            p.i += 1;
+            continue;
+        }
+        if (bytes[p.i] == ']') {
+            p.i += 1;
+            break;
+        }
+        return error.InvalidFormat;
+    }
+    p.skipWs();
+    if (p.i != bytes.len) return error.InvalidFormat;
+    return addr;
+}
+
+fn writeAddressOut(addr: *const doc_mod.Address) i32 {
+    const n = writeAddressJson(out_buf[0..], addr) catch return E_OVERFLOW;
+    out_len = @intCast(n);
+    return @intCast(n);
+}
+
+/// Content address of the whole document as JSON `[[replica,seq],...]`.
+export fn v3_addr_of() i32 {
+    const d = doc orelse return E_STATE;
+    var addr = d.addrOf(null, null) catch |e| return status(e);
+    defer addr.deinit();
+    return writeAddressOut(&addr);
+}
+
+/// Content address of the inclusive span `[start, end]` (packed ids) as JSON.
+export fn v3_addr_of_range(start: u64, end: u64) i32 {
+    const d = doc orelse return E_STATE;
+    const s = unpackId(start) orelse return E_UNKNOWN_ID;
+    const e = unpackId(end) orelse return E_UNKNOWN_ID;
+    var addr = d.addrOf(s, e) catch |err| return status(err);
+    defer addr.deinit();
+    return writeAddressOut(&addr);
+}
+
+/// Render the whole document at a historical address (JSON in `in_buf`).
+/// Read-only; returns UTF-16LE byte length in `out_buf`.
+export fn v3_render_at(len: u32) i32 {
+    const d = doc orelse return E_STATE;
+    if (len == 0 or len > in_cap) return E_INVALID;
+    _ = arena.reset(.retain_capacity);
+    var addr = parseAddress(arena.allocator(), in_buf[0..len]) catch return E_INVALID;
+    defer addr.deinit();
+    const text = d.renderAtAlloc(arena.allocator(), &addr, null, null) catch |err| return status(err);
+    if (text.len * 2 > out_cap) return E_OVERFLOW;
+    const bytes = std.mem.sliceAsBytes(text);
+    @memcpy(out_buf[0..bytes.len], bytes);
+    out_len = @intCast(bytes.len);
+    return @intCast(bytes.len);
+}
+
+/// Render the inclusive span `[start, end]` at a historical address.
+export fn v3_render_at_range(len: u32, start: u64, end: u64) i32 {
+    const d = doc orelse return E_STATE;
+    if (len == 0 or len > in_cap) return E_INVALID;
+    const s = unpackId(start) orelse return E_UNKNOWN_ID;
+    const e = unpackId(end) orelse return E_UNKNOWN_ID;
+    _ = arena.reset(.retain_capacity);
+    var addr = parseAddress(arena.allocator(), in_buf[0..len]) catch return E_INVALID;
+    defer addr.deinit();
+    const text = d.renderAtAlloc(arena.allocator(), &addr, s, e) catch |err| return status(err);
+    if (text.len * 2 > out_cap) return E_OVERFLOW;
+    const bytes = std.mem.sliceAsBytes(text);
+    @memcpy(out_buf[0..bytes.len], bytes);
+    out_len = @intCast(bytes.len);
+    return @intCast(bytes.len);
 }
 
 // ── render ─────────────────────────────────────────────────────────────────
@@ -898,4 +1102,150 @@ test "abi: out-of-order apply returns E_OUT_OF_ORDER and leaves the doc intact" 
     const text = try readOut(testing.allocator);
     defer testing.allocator.free(text);
     try testing.expectEqualSlices(u16, &[_]u16{ 'b', 'a' }, text);
+}
+
+test "abi: snapshot and restore round-trip; failed restore keeps the doc intact" {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+    writeText(&[_]u16{ 'a', 'b', 'c' });
+    try testing.expect(v3_insert(0, 0, 6) > 0);
+    try testing.expect(v3_hide(1, 1) > 0);
+    try testing.expectEqual(@as(i32, 4), v3_render()); // "ac"
+
+    const snap_len = v3_snapshot();
+    try testing.expect(snap_len > 0);
+    const snap = try a.dupe(u8, out_buf[0..@intCast(snap_len)]);
+    defer a.free(snap);
+
+    // Restore as a fresh replica (not present in the snapshot).
+    v3_deinit();
+    try testing.expectEqual(@as(i32, 0), v3_init(2, 64));
+    @memcpy(in_buf[0..snap.len], snap);
+    try testing.expectEqual(@as(i32, 0), v3_restore(@intCast(snap.len)));
+    try testing.expectEqual(@as(u32, 3), v3_total_len());
+    try testing.expectEqual(@as(u32, 2), v3_vis_len());
+    try testing.expectEqual(@as(i32, 4), v3_render());
+    const text = try readOut(a);
+    defer a.free(text);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'a', 'c' }, text);
+    try testing.expectEqual(@as(i32, 0), v3_undo(0)); // restored: no log
+
+    // A malformed restore leaves the restored document untouched.
+    @memcpy(in_buf[0..snap.len], snap);
+    in_buf[0] = 'X';
+    try testing.expectEqual(E_INVALID, v3_restore(@intCast(snap.len)));
+    try testing.expectEqual(@as(u32, 3), v3_total_len());
+    try testing.expectEqual(@as(i32, 4), v3_render());
+
+    // Restoring as the author preserves next_seq: the next edit continues
+    // sequence numbering rather than colliding with existing ids.
+    v3_deinit();
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    @memcpy(in_buf[0..snap.len], snap);
+    try testing.expectEqual(@as(i32, 0), v3_restore(@intCast(snap.len)));
+    writeText(&[_]u16{'!'});
+    try testing.expect(v3_insert(2, 0, 2) > 0);
+    const next_id = v3_id_at(2);
+    try testing.expectEqual(@as(u16, 1), @as(u16, @truncate(next_id >> 32)));
+    try testing.expectEqual(@as(u32, 5), @as(u32, @truncate(next_id)));
+}
+
+test "abi: restored snapshot loads history and unapply crosses the snapshot boundary" {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+    writeText(&[_]u16{ 'a', 'b', 'c' });
+    const ins_len = v3_insert(0, 0, 6);
+    try testing.expect(ins_len > 0);
+    const ins_frame = try a.dupe(u8, out_buf[0..@intCast(ins_len)]);
+    defer a.free(ins_frame);
+    const hide_len = v3_hide(1, 1);
+    try testing.expect(hide_len > 0);
+    const hide_frame = try a.dupe(u8, out_buf[0..@intCast(hide_len)]);
+    defer a.free(hide_frame);
+    try testing.expectEqual(@as(i32, 4), v3_render()); // "ac"
+
+    const snap_len = v3_snapshot();
+    try testing.expect(snap_len > 0);
+    const snap = try a.dupe(u8, out_buf[0..@intCast(snap_len)]);
+    defer a.free(snap);
+
+    v3_deinit();
+    try testing.expectEqual(@as(i32, 0), v3_init(2, 64));
+    @memcpy(in_buf[0..snap.len], snap);
+    try testing.expectEqual(@as(i32, 0), v3_restore(@intCast(snap.len)));
+    // Crossing the snapshot boundary without loaded history is explicit.
+    try testing.expectEqual(E_NEED_HISTORY, v3_unapply(1));
+
+    var log_len: usize = 0;
+    @memcpy(in_buf[log_len..][0..ins_frame.len], ins_frame);
+    log_len += ins_frame.len;
+    @memcpy(in_buf[log_len..][0..hide_frame.len], hide_frame);
+    log_len += hide_frame.len;
+    try testing.expectEqual(@as(i32, 2), v3_load_history(@intCast(log_len)));
+    try testing.expectEqual(@as(i32, 1), v3_unapply(1)); // hide
+    try testing.expectEqual(@as(i32, 6), v3_render()); // "abc"
+    try testing.expectEqual(@as(i32, 1), v3_unapply(1)); // insert
+    try testing.expectEqual(@as(i32, 0), v3_render());
+    try testing.expectEqual(E_BAD_UNWIND, v3_unapply(1));
+}
+
+test "abi: addrOf and renderAt are read-only historical views" {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+    writeText(&[_]u16{ 'a', 'b', 'c' });
+    try testing.expect(v3_insert(0, 0, 6) > 0);
+    const early_len = v3_addr_of();
+    try testing.expect(early_len > 0);
+    const early = try a.dupe(u8, out_buf[0..@intCast(early_len)]);
+    defer a.free(early);
+
+    try testing.expect(v3_hide(1, 1) > 0);
+    const late_len = v3_addr_of();
+    try testing.expect(late_len > 0);
+    const late = try a.dupe(u8, out_buf[0..@intCast(late_len)]);
+    defer a.free(late);
+    try testing.expect(!std.mem.eql(u8, early, late));
+
+    @memcpy(in_buf[0..early.len], early);
+    try testing.expectEqual(@as(i32, 6), v3_render_at(@intCast(early.len)));
+    const early_text = try readOut(a);
+    defer a.free(early_text);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'a', 'b', 'c' }, early_text);
+
+    @memcpy(in_buf[0..late.len], late);
+    try testing.expectEqual(@as(i32, 4), v3_render_at(@intCast(late.len)));
+    const late_text = try readOut(a);
+    defer a.free(late_text);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'a', 'c' }, late_text);
+
+    // Ranged historical render, inclusive endpoints.
+    const b_id = packId(.{ .replica = 1, .seq = 2 });
+    const c_id = packId(.{ .replica = 1, .seq = 3 });
+    @memcpy(in_buf[0..early.len], early);
+    try testing.expectEqual(@as(i32, 4), v3_render_at_range(@intCast(early.len), b_id, c_id));
+    const range_text = try readOut(a);
+    defer a.free(range_text);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'b', 'c' }, range_text);
+
+    // addrOf for a range includes the span's history and excludes other slots.
+    const a_id = packId(.{ .replica = 1, .seq = 1 });
+    const range_addr_len = v3_addr_of_range(a_id, b_id);
+    try testing.expect(range_addr_len > 0);
+    try testing.expectEqualSlices(u8, "[[1,4]]", out_buf[0..@intCast(range_addr_len)]);
+    const solo_addr_len = v3_addr_of_range(a_id, a_id);
+    try testing.expect(solo_addr_len > 0);
+    try testing.expectEqualSlices(u8, "[[1,1]]", out_buf[0..@intCast(solo_addr_len)]);
+
+    // Unknown ids / inverted ranges / malformed addresses are errors.
+    const ghost = packId(.{ .replica = 9, .seq = 9 });
+    try testing.expectEqual(E_UNKNOWN_ID, v3_addr_of_range(ghost, b_id));
+    try testing.expectEqual(E_INVALID_RANGE, v3_addr_of_range(c_id, a_id));
+    @memcpy(in_buf[0..early.len], early);
+    try testing.expectEqual(E_INVALID_RANGE, v3_render_at_range(@intCast(early.len), c_id, a_id));
+    @memcpy(in_buf[0..3], "bad");
+    try testing.expectEqual(E_INVALID, v3_render_at(3));
+    try testing.expectEqual(E_INVALID, v3_render_at(0));
 }

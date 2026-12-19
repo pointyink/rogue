@@ -23,6 +23,8 @@ const E_OVERFLOW = -7
 const E_UNKNOWN_ID = -8
 const E_INVALID_RANGE = -9
 const E_OUT_OF_ORDER = -14
+const E_NEED_HISTORY = -15
+const E_INVALID_HISTORY = -16
 
 const PARKABLE = new Set([E_MISSING_DEP, E_MISSING_ANCHOR, E_MISSING_TARGET])
 
@@ -40,6 +42,8 @@ function errorOf(code) {
   if (code === E_INVALID_RANGE) return { type: CrdtErrorKind.out_of_bounds, name: 'out_of_bounds' }
   if (code === E_OVERFLOW) return { type: CrdtErrorKind.render_overflow, name: 'render_overflow' }
   if (code === E_OUT_OF_ORDER) return { type: CrdtErrorKind.invalid_group, name: 'out_of_order' }
+  if (code === E_NEED_HISTORY) return { type: CrdtErrorKind.invalid_group, name: 'need_history' }
+  if (code === E_INVALID_HISTORY) return { type: CrdtErrorKind.parse_error, name: 'invalid_history' }
   return { type: CrdtErrorKind.parse_error, name: 'parse_error' }
 }
 
@@ -130,6 +134,11 @@ export async function createEngine({ replica, capacity = 1 << 16, onError }) {
     return new TextDecoder('utf-16le').decode(u8().subarray(outPtr, outPtr + bytes))
   }
 
+  /** @param {number} bytes */
+  function readUtf8(bytes) {
+    return new TextDecoder().decode(u8().subarray(outPtr, outPtr + bytes))
+  }
+
   const crdt = {
     /** @param {string} [startId] @param {string} [endId] @returns {string | null} */
     render(startId, endId) {
@@ -146,18 +155,67 @@ export async function createEngine({ replica, capacity = 1 << 16, onError }) {
       return readUtf16(rc)
     },
 
-    /** Core supports historical views; ABI wiring is not exposed yet, so callers fall back to a full render. */
-    renderAt() {
-      return null
+    /**
+     * Read-only historical render at a content address (the JSON string from
+     * `addrOf`). Returns null for a stale/unknown range or unknown id, like
+     * `render`, and `''` on a real failure.
+     * @param {string} addr
+     * @param {string} [startId]
+     * @param {string} [endId]
+     */
+    renderAt(addr, startId, endId) {
+      if (typeof addr !== 'string') return null
+      const bytes = new TextEncoder().encode(addr)
+      writeIn(bytes)
+      let rc
+      if (startId === undefined) {
+        rc = exp.v3_render_at(bytes.length)
+      } else {
+        if (typeof startId !== 'string' || typeof endId !== 'string') return null
+        const s = parseId(startId)
+        const e = parseId(endId)
+        if (!s || !e) return null
+        rc = exp.v3_render_at_range(bytes.length, packId(s), packId(e))
+      }
+      if (rc < 0) {
+        if (rc === E_UNKNOWN_ID || rc === E_INVALID_RANGE) return null
+        fail(rc)
+        return ''
+      }
+      lastError = null
+      return readUtf16(rc)
     },
 
-    /** No ABI content address yet: null tells the shell to undo from the top of the log. */
+    /** v3 undo cursors are event ids; keep `head` null so undo starts from the top. */
     head() {
       return null
     },
 
-    addrOf() {
-      return null
+    /**
+     * Content address of the whole doc (or the inclusive range when both ids
+     * are given) as JSON `[[replica,seq],...]`.
+     * @param {string} [startId]
+     * @param {string} [endId]
+     * @returns {string | null}
+     */
+    addrOf(startId, endId) {
+      let rc
+      if (startId === undefined) {
+        rc = exp.v3_addr_of()
+      } else {
+        if (typeof startId !== 'string' || typeof endId !== 'string') return null
+        const s = parseId(startId)
+        const e = parseId(endId)
+        if (!s || !e) return null
+        rc = exp.v3_addr_of_range(packId(s), packId(e))
+      }
+      if (rc < 0) {
+        if (rc === E_UNKNOWN_ID || rc === E_INVALID_RANGE) return null
+        fail(rc)
+        return null
+      }
+      lastError = null
+      return readUtf8(rc)
     },
 
     /** @param {Uint8Array} payload @returns {{ minIx: number, maxIx: number } | null} */
@@ -219,6 +277,55 @@ export async function createEngine({ replica, capacity = 1 << 16, onError }) {
       if (PARKABLE.has(rc)) return 0
       lastError = errorOf(rc)
       return -1
+    },
+
+    /** Full-document snapshot as opaque bytes, or null on failure. */
+    snapshot() {
+      const rc = exp.v3_snapshot()
+      if (rc < 0) {
+        fail(rc)
+        return null
+      }
+      lastError = null
+      return readOut()
+    },
+
+    /**
+     * Replace the document with a snapshot previously produced by `snapshot`.
+     * Keeps the engine's replica id; ledger state resets. @param {Uint8Array} bytes
+     * @returns {boolean}
+     */
+    restore(bytes) {
+      writeIn(bytes)
+      const rc = exp.v3_restore(bytes.length)
+      if (rc < 0) return fail(rc)
+      units.length = 0
+      batchEvents = 0
+      lastError = null
+      return true
+    },
+
+    /**
+     * Load the restored snapshot's origin ops from concatenated op frames so
+     * `unapply` can cross the snapshot boundary. Returns the loaded event count,
+     * or false on failure. @param {Uint8Array} payload
+     * @returns {number | false}
+     */
+    loadHistory(payload) {
+      writeIn(payload)
+      const rc = exp.v3_load_history(payload.length)
+      if (rc < 0) return fail(rc)
+      lastError = null
+      return rc
+    },
+
+    /** Un-apply exactly `events` applied events (low-level; `revertTail` counts units). @param {number} events @returns {number | false} */
+    unapply(events) {
+      if (events <= 0) return 0
+      const rc = exp.v3_unapply(events)
+      if (rc < 0) return fail(rc)
+      lastError = null
+      return rc
     },
 
     /** @param {number} k @returns {number} payload units reverted */

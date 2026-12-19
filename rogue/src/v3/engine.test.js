@@ -251,4 +251,106 @@ describe('v3 engine (shell surface)', () => {
       a.deinit()
     }
   })
+
+  test('snapshot and restore round-trip full state', async () => {
+    const a = await replicaOf(1)
+    try {
+      insert(a, 0, 'abc')
+      hide(a, 1, 1) // "ac"
+      const snap = /** @type {Uint8Array} */ (a.snapshot())
+      expect(snap).toBeInstanceOf(Uint8Array)
+
+      // Restore on a fresh replica not present in the snapshot.
+      const b = await replicaOf(2)
+      try {
+        expect(b.restore(snap)).toBe(true)
+        expect(b.render()).toBe('ac')
+        expect(b.visLen()).toBe(2)
+        expect(b.undo(null)).toBeNull() // restored: no applied log
+        insert(b, 2, '!')
+        expect(b.render()).toBe('ac!')
+        expect(b.idAtVisIx(2)).toBe('2:1')
+      } finally {
+        b.deinit()
+      }
+
+      // Restore as the author preserves next_seq.
+      const c = await replicaOf(1)
+      try {
+        expect(c.restore(snap)).toBe(true)
+        insert(c, 2, '!')
+        expect(c.idAtVisIx(2)).toBe('1:5')
+
+        // A malformed body fails and leaves the engine untouched.
+        const bad = /** @type {Uint8Array} */ (snap.slice())
+        bad[0] ^= 1
+        expect(c.restore(bad)).toBe(false)
+        expect(c.readCrdtError()).not.toBeNull()
+        expect(c.render()).toBe('ac!')
+      } finally {
+        c.deinit()
+      }
+    } finally {
+      a.deinit()
+    }
+  })
+
+  test('loadHistory enables unapply across a restored snapshot boundary', async () => {
+    const a = await replicaOf(1)
+    try {
+      const f1 = /** @type {Uint8Array} */ (insert(a, 0, 'abc'))
+      const f2 = /** @type {Uint8Array} */ (hide(a, 1, 1))
+      const snap = /** @type {Uint8Array} */ (a.snapshot())
+      const log = new Uint8Array(f1.length + f2.length)
+      log.set(f1, 0)
+      log.set(f2, f1.length)
+
+      const b = await replicaOf(2)
+      try {
+        expect(b.restore(snap)).toBe(true)
+        expect(b.render()).toBe('ac')
+        expect(b.unapply(1)).toBe(false)
+        expect(b.readCrdtError()?.name).toBe('need_history')
+        expect(b.loadHistory(log)).toBe(2)
+        expect(b.unapply(1)).toBe(1) // hide
+        expect(b.render()).toBe('abc')
+        expect(b.unapply(1)).toBe(1) // insert
+        expect(b.render()).toBe('')
+        expect(b.unapply(1)).toBe(false)
+        expect(b.readCrdtError()?.name).toBe('parse_error') // E_BAD_UNWIND
+      } finally {
+        b.deinit()
+      }
+    } finally {
+      a.deinit()
+    }
+  })
+
+  test('addrOf and renderAt are read-only historical views', async () => {
+    const a = await replicaOf(1)
+    try {
+      insert(a, 0, 'abc')
+      const early = a.addrOf()
+      expect(early).toBe('[[1,3]]')
+      hide(a, 1, 1)
+      const late = a.addrOf()
+      expect(late).toBe('[[1,4]]')
+      expect(late).not.toBe(early)
+
+      const before = a.snapshot()
+      expect(a.renderAt(/** @type {string} */ (early))).toBe('abc')
+      expect(a.renderAt(/** @type {string} */ (late))).toBe('ac')
+      expect(a.renderAt(/** @type {string} */ (early), '1:2', '1:3')).toBe('bc')
+      expect(a.renderAt(/** @type {string} */ (early), '1:3', '1:2')).toBeNull()
+      expect(a.renderAt(/** @type {string} */ (early), '9:9', '1:3')).toBeNull()
+      expect(a.addrOf('1:1', '1:2')).toBe('[[1,4]]')
+      expect(a.addrOf('1:1', '1:1')).toBe('[[1,1]]')
+      expect(a.addrOf('1:3', '1:1')).toBeNull()
+      expect(a.addrOf('9:9', '1:1')).toBeNull()
+      expect(a.renderAt('not-an-address')).toBe('')
+      expect(a.snapshot()).toEqual(before)
+    } finally {
+      a.deinit()
+    }
+  })
 })
