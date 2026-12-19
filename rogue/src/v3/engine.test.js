@@ -86,6 +86,31 @@ describe('v3 engine (shell surface)', () => {
     }
   })
 
+  test('an out-of-order payload is rejected and a rewind+replay converges', async () => {
+    const a = await replicaOf(1)
+    const b = await replicaOf(2)
+    const c = await replicaOf(3)
+    try {
+      const f1 = /** @type {Uint8Array} */ (insert(a, 0, 'a'))
+      const f2 = /** @type {Uint8Array} */ (insert(b, 0, 'b'))
+      // Higher-key replica 2 lands first; replica 1's lower key is out of order.
+      expect(c.merge(f2)).toBe(1)
+      expect(c.merge(f1)).toBe(-1)
+      expect(c.readCrdtError()?.name).toBe('out_of_order')
+      expect(c.render()).toBe('b')
+      // Driver shape: unwind the suffix, replay in canonical order.
+      expect(c.revertTail(1)).toBe(1)
+      expect(c.merge(f1)).toBe(1)
+      expect(c.merge(f2)).toBe(1)
+      expect(c.visLen()).toBe(2)
+      expect(c.render()).toBe('ba')
+    } finally {
+      a.deinit()
+      b.deinit()
+      c.deinit()
+    }
+  })
+
   test('a payload with a missing dependency parks and applies nothing', async () => {
     const a = await replicaOf(1)
     const b = await replicaOf(2)

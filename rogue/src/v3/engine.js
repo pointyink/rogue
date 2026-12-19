@@ -22,6 +22,7 @@ const E_STATE = -6
 const E_OVERFLOW = -7
 const E_UNKNOWN_ID = -8
 const E_INVALID_RANGE = -9
+const E_OUT_OF_ORDER = -14
 
 const PARKABLE = new Set([E_MISSING_DEP, E_MISSING_ANCHOR, E_MISSING_TARGET])
 
@@ -38,6 +39,7 @@ function errorOf(code) {
   if (code === E_UNKNOWN_ID) return { type: CrdtErrorKind.unknown_id, name: 'unknown_id' }
   if (code === E_INVALID_RANGE) return { type: CrdtErrorKind.out_of_bounds, name: 'out_of_bounds' }
   if (code === E_OVERFLOW) return { type: CrdtErrorKind.render_overflow, name: 'render_overflow' }
+  if (code === E_OUT_OF_ORDER) return { type: CrdtErrorKind.invalid_group, name: 'out_of_order' }
   return { type: CrdtErrorKind.parse_error, name: 'parse_error' }
 }
 

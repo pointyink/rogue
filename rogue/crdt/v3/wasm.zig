@@ -42,6 +42,7 @@ pub const E_TOO_MANY_DEPS: i32 = -10;
 pub const E_TOO_MANY_OPS: i32 = -11;
 pub const E_SEQ_OUT_OF_RANGE: i32 = -12;
 pub const E_BAD_UNWIND: i32 = -13;
+pub const E_OUT_OF_ORDER: i32 = -14;
 
 /// 1 MB of payload (or UTF-16 text) in, 8 MB of render/snapshot out. Both are
 /// static pages of linear memory, so `v3_used_bytes` excludes them, exactly
@@ -126,6 +127,7 @@ fn status(err: anyerror) i32 {
         error.MissingDep => E_MISSING_DEP,
         error.MissingAnchor => E_MISSING_ANCHOR,
         error.MissingTarget => E_MISSING_TARGET,
+        error.OutOfOrder => E_OUT_OF_ORDER,
         error.OutOfMemory => E_OOM,
         // A backlog past SEQ_WINDOW is a resync signal, not memory exhaustion.
         error.SeqOutOfRange => E_SEQ_OUT_OF_RANGE,
@@ -849,4 +851,51 @@ test "abi: undo and redo emit compensating frames; bottom and unknown cursor" {
     try testing.expectEqual(E_UNKNOWN_ID, v3_redo(packId(.{ .replica = 9, .seq = 9 })));
     // Redo with no cursor is nothing to redo.
     try testing.expectEqual(@as(i32, 0), v3_redo(0));
+}
+
+test "abi: out-of-order apply returns E_OUT_OF_ORDER and leaves the doc intact" {
+    var op1 = doc_mod.InsertOp{
+        .id = .{ .replica = 1, .seq = 1 },
+        .rank = 1,
+        .anchor = null,
+        .text = &[_]u16{'a'},
+    };
+    op1.deps_len = 0;
+    var op2 = doc_mod.InsertOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 1,
+        .anchor = null,
+        .text = &[_]u16{'b'},
+    };
+    op2.deps_len = 0;
+
+    var local = std.heap.ArenaAllocator.init(testing.allocator);
+    defer local.deinit();
+    const f1 = try codec.encode(local.allocator(), .{ .insert = op1 });
+    const f2 = try codec.encode(local.allocator(), .{ .insert = op2 });
+
+    try testing.expectEqual(@as(i32, 0), v3_init(9, 64));
+    defer v3_deinit();
+
+    // Higher key (replica 2) first; then the lower-key replica-1 op must be
+    // refused as out of order, leaving the fold untouched.
+    @memcpy(in_buf[0..f2.len], f2);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(f2.len)));
+    const before = v3_used_bytes();
+    @memcpy(in_buf[0..f1.len], f1);
+    try testing.expectEqual(E_OUT_OF_ORDER, v3_apply(@intCast(f1.len)));
+    try testing.expectEqual(@as(u32, 1), v3_total_len());
+    try testing.expectEqual(before, v3_used_bytes());
+
+    // Driver path: unwind the suffix, replay in canonical order.
+    try testing.expectEqual(@as(i32, 1), v3_unapply(1));
+    @memcpy(in_buf[0..f1.len], f1);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(f1.len)));
+    @memcpy(in_buf[0..f2.len], f2);
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(f2.len)));
+    try testing.expectEqual(@as(u32, 2), v3_total_len());
+    try testing.expectEqual(@as(i32, 4), v3_render());
+    const text = try readOut(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'b', 'a' }, text);
 }
