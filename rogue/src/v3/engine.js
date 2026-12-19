@@ -146,12 +146,12 @@ export async function createEngine({ replica, capacity = 1 << 16, onError }) {
       return readUtf16(rc)
     },
 
-    /** No content-address history in v3 yet: callers fall back to a full render. */
+    /** Core supports historical views; ABI wiring is not exposed yet, so callers fall back to a full render. */
     renderAt() {
       return null
     },
 
-    /** No content address: null tells the shell to undo from the top of the log. */
+    /** No ABI content address yet: null tells the shell to undo from the top of the log. */
     head() {
       return null
     },

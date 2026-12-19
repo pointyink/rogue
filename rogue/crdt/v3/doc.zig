@@ -423,8 +423,12 @@ pub const Doc = struct {
     max_rank: u32 = 0,
     /// Canonical-order guard: key (rank, replica, seq) of the last applied
     /// event. `apply` requires every new event to be strictly after it. A
-    /// restored snapshot seeds this from the last event in its fold; when the
-    /// applied log empties, unapply falls back to `base_key_*`.
+    /// restored snapshot seeds this from the maximum provenance key in its
+    /// fold (for a multi-char insert run that is the run's last consumed seq),
+    /// while unapply restores an event's start id seq; the distinction is
+    /// harmless because seq only breaks ties at equal rank and replica, where a
+    /// valid boundary always advances rank. When the applied log empties,
+    /// unapply falls back to `base_key_*`.
     last_key_rank: u32 = 0,
     last_key_replica: u16 = 0,
     last_key_seq: u32 = 0,
@@ -1565,6 +1569,12 @@ pub const Doc = struct {
     }
 
     fn unapplyBaseEvent(self: *Doc, ev: BaseEvent) !void {
+        if (ev.target_start > self.base_targets.items.len) return error.InvalidUnapply;
+        if (ev.target_count > self.base_targets.items.len - ev.target_start) return error.InvalidUnapply;
+        if (ev.removed_start > self.base_removed.items.len) return error.InvalidUnapply;
+        if (ev.removed_len > self.base_removed.items.len - ev.removed_start) return error.InvalidUnapply;
+        if (self.frontier_len == 0) return error.InvalidUnapply;
+        if (@as(usize, self.frontier_len) - 1 + ev.removed_len > MAX_DEPS) return error.InvalidUnapply;
         switch (ev.kind) {
             .insert => {
                 var i: u32 = 0;
@@ -1592,6 +1602,7 @@ pub const Doc = struct {
                 var checked = std.ArrayListUnmanaged(u32).empty;
                 defer checked.deinit(self.allocator);
                 for (targets) |t| {
+                    if (t.len == 0) return error.InvalidUnapply;
                     var i: u32 = 0;
                     while (i < t.len) : (i += 1) {
                         const slot = self.slotOf(t.id.replica, t.id.seq + i);
