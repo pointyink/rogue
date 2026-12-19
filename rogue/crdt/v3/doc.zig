@@ -212,7 +212,8 @@ pub const SkipSet = struct {
                     if (@as(u64, r.seq_start) <= prev_end) {
                         const r_end: u64 = @as(u64, r.seq_start) + r.seq_len;
                         const end = @max(prev_end, r_end);
-                        prev.seq_len = @intCast(end - prev.seq_start);
+                        const span = end - prev.seq_start;
+                        prev.seq_len = @intCast(@min(span, @as(u64, std.math.maxInt(u32))));
                         continue;
                     }
                 }
@@ -1137,8 +1138,9 @@ pub const Doc = struct {
         const ops = multi.ops;
         // A payload lands atomically, so both ends applied means the whole unit
         // did. The tail check is required, not paranoid: `unapply(n)` is
-        // event-granular, so a caller can leave a payload half-applied, and then
-        // only the missing suffix may be re-applied.
+        // event-granular, so a caller can leave a payload half-applied; a
+        // redelivery passes the whole MultiOp again and its applied prefix is
+        // skipped, applying only the missing suffix.
         if (self.isApplied(ops[0].id()) and self.isApplied(ops[ops.len - 1].id())) return 0;
 
         var first_new: usize = 0;
@@ -2004,6 +2006,12 @@ pub const Doc = struct {
             }
             for (snap.version) |v| {
                 if (v.replica == replica) return error.ReplicaAlreadyUsed;
+            }
+            // A dominated visibility event is retained in history even when it
+            // is neither a node nor a frontier head; its replica still appears
+            // in the snapshot, so restoring as the same author must be refused.
+            for (snap.hist_replica) |r| {
+                if (r == replica) return error.ReplicaAlreadyUsed;
             }
         }
         const ns = if (snap.author == replica) snap.next_seq else 1;
@@ -4029,4 +4037,39 @@ test "snapshot restore keeps dominated history events as applied for deps" {
     _ = try restored.apply(MultiOp.init(&.{.{ .insert = dep_op }}));
     try std.testing.expect(restored.isApplied(hide_b.id));
     try expectRender(&restored, "azc");
+}
+
+test "fromSnapshot refuses a replica that appears only in dominated history" {
+    var base_doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer base_doc.deinit();
+    const base = try base_doc.localInsert(0, &[_]u16{ 'a', 'b' });
+    const b_id = EventId{ .replica = 1, .seq = 2 };
+
+    // Replica 2 hides b (rank 2), then replica 3 shows b (rank 3, depends on the
+    // hide): hide_b is dominated — in replica 2's history but neither a node nor
+    // a frontier head.
+    var r2 = try Doc.init(std.testing.allocator, 2, 64);
+    defer r2.deinit();
+    _ = try r2.apply(MultiOp.init(&.{.{ .insert = base }}));
+    const hide = try r2.localHideTargets(&[_]Target{.{ .id = b_id, .len = 1 }});
+
+    var r3 = try Doc.init(std.testing.allocator, 3, 64);
+    defer r3.deinit();
+    _ = try r3.apply(MultiOp.init(&.{.{ .insert = base }}));
+    _ = try r3.apply(MultiOp.init(&.{.{ .hide = hide }}));
+    _ = try r3.localShow(&[_]Target{.{ .id = b_id, .len = 1 }});
+
+    var snap = try r3.snapshotAlloc(std.testing.allocator);
+    defer snap.deinit();
+    try std.testing.expectEqual(@as(u8, 1), snap.vis[1]); // show wins
+    try std.testing.expectEqual(@as(usize, 2), snap.hist_replica.len);
+    // The losing replica id exists only in history, not in nodes or version.
+    for (snap.version) |v| try std.testing.expect(v.replica != 2);
+    for (snap.replica) |r| try std.testing.expect(r != 2);
+
+    try std.testing.expectError(error.ReplicaAlreadyUsed, Doc.fromSnapshot(std.testing.allocator, &snap, 2));
+    // A fresh replica is still fine.
+    var fresh = try Doc.fromSnapshot(std.testing.allocator, &snap, 9);
+    defer fresh.deinit();
+    try expectRender(&fresh, "ab");
 }
