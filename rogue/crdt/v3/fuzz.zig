@@ -448,21 +448,10 @@ test "codec: corrupted frames never read out of bounds" {
     }
 }
 
-fn skipSetForOps(aa: std.mem.Allocator, ops: []const Op) !doc_mod.SkipSet {
-    const ranges = try aa.alloc(doc_mod.SkipRange, ops.len);
-    for (ops, 0..) |op, i| {
-        ranges[i] = switch (op) {
-            .insert => |o| .{ .replica = o.id.replica, .seq_start = o.id.seq, .seq_len = @intCast(o.text.len) },
-            .hide, .show => |o| .{ .replica = o.id.replica, .seq_start = o.id.seq, .seq_len = 1 },
-        };
-    }
-    return doc_mod.SkipSet.init(aa, ranges);
-}
-
-/// Author a random local history, snapshot every step, then wind the final
-/// snapshot back to a random earlier prefix with SkipSet + rewindAlloc. The
-/// derived state (nodes, visibility, per-slot history, frontier) must equal the
-/// snapshot recorded at that step.
+/// Author a random local history, snapshot every step, then restore the final
+/// snapshot, load its origin ops from the log, and unwind a random suffix with
+/// the unified unapply (crossing the snapshot boundary). The resulting state
+/// must equal the snapshot recorded at that step.
 fn rewindPrefixFuzz(seed: u64, n_steps: usize) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -486,14 +475,24 @@ fn rewindPrefixFuzz(seed: u64, n_steps: usize) !void {
     }
 
     const target = rand.uintLessThan(usize, n_steps + 1);
-    var skip = try skipSetForOps(aa, ops.items[target..]);
-    defer skip.deinit();
-    var derived = try snaps.items[n_steps].rewindAlloc(aa, &skip, snaps.items[target].version);
+    var restored = try Doc.fromSnapshot(std.testing.allocator, &snaps.items[n_steps], 1);
+    defer restored.deinit();
+    try restored.loadHistory(ops.items);
+    const k: u32 = @intCast(n_steps - target);
+    try std.testing.expectEqual(k, try restored.unapply(k));
+    try expectTreapConsistent(&restored);
+    var derived = try restored.snapshotAlloc(aa);
     defer derived.deinit();
     try expectSnapshotsEq(&snaps.items[target], &derived);
+
+    // Replaying the unwound suffix returns to the recorded final state.
+    for (ops.items[target..]) |*op| _ = try restored.apply(MultiOp.one(op));
+    var replayed = try restored.snapshotAlloc(aa);
+    defer replayed.deinit();
+    try expectSnapshotsEq(&snaps.items[n_steps], &replayed);
 }
 
-test "snapshot rewind to a random prefix matches the recorded snapshot" {
+test "unified unapply to a random prefix matches the recorded snapshot" {
     const full = fullSweep();
     const seeds: u64 = if (full) 60 else 15;
     const steps: usize = if (full) 120 else 40;
@@ -526,11 +525,10 @@ fn applyAllParking(aa: std.mem.Allocator, driver: *Driver, doc: *Doc, ops: []con
 }
 
 /// Branches built independently from one base; merge all of them into a head
-/// replica in scrambled arrival order, then derive a snapshot that keeps a
-/// random subset of branches by excluding the others. Must equal the snapshot
-/// built by applying only the kept branches — including when their keys
-/// interleave with the excluded branch (a causal version that is not a key
-/// prefix).
+/// replica in scrambled arrival order. Restore the head, load its origin ops
+/// from the log, unwind every branch event with the unified unapply back to the
+/// base snapshot, then apply a random subset of branches. Must equal the
+/// snapshot built by applying only the kept branches.
 fn rewindBranchesFuzz(seed: u64) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -543,7 +541,7 @@ fn rewindBranchesFuzz(seed: u64) !void {
     defer base_doc.deinit();
     var base_hidden = std.ArrayListUnmanaged(EventId).empty;
     const base_text = try aa.dupe(u16, &[_]u16{ 'b', 'a', 's', 'e' });
-    _ = try base_doc.localInsert(0, base_text);
+    const base_op = try base_doc.localInsert(0, base_text);
     var base_snap = try base_doc.snapshotAlloc(aa);
 
     const n_branch = 4;
@@ -580,29 +578,45 @@ fn rewindBranchesFuzz(seed: u64) !void {
     try applyAllParking(aa, &head_driver, &head, scrambled.items);
     var head_snap = try head.snapshotAlloc(aa);
 
-    // Target: only the kept branches, applied in canonical order.
+    // Full op log for the head snapshot: the base event plus every branch op.
+    var all_ops = std.ArrayListUnmanaged(Op).empty;
+    try all_ops.append(aa, .{ .insert = base_op });
+    for (0..n_branch) |b| try all_ops.appendSlice(aa, branch_ops[b].items);
+
+    // Unwind every branch event back to the base snapshot via unified unapply.
+    var restored = try Doc.fromSnapshot(std.testing.allocator, &head_snap, 30);
+    defer restored.deinit();
+    try restored.loadHistory(all_ops.items);
+    const total_branch_events: u32 = @intCast(n_branch * per_branch);
+    try std.testing.expectEqual(total_branch_events, try restored.unapply(total_branch_events));
+    var back_to_base = try restored.snapshotAlloc(aa);
+    defer back_to_base.deinit();
+    try expectSnapshotsEq(&base_snap, &back_to_base);
+
+    // Rebuild the target from the unwound base with only the kept branches.
+    var kept_ops = std.ArrayListUnmanaged(Op).empty;
+    for (0..n_branch) |b| {
+        if (keep_branch[b]) try kept_ops.appendSlice(aa, branch_ops[b].items);
+    }
+    var replay_driver = Driver.init(aa);
+    defer replay_driver.deinit();
+    try applyAllParking(aa, &replay_driver, &restored, kept_ops.items);
+
+    // Target: only the kept branches, applied in canonical order from base.
     var target_doc = try Doc.fromSnapshot(std.testing.allocator, &base_snap, 21);
     defer target_doc.deinit();
     var target_driver = Driver.init(aa);
     defer target_driver.deinit();
-    var kept_ops = std.ArrayListUnmanaged(Op).empty;
-    var skipped_ops = std.ArrayListUnmanaged(Op).empty;
-    for (0..n_branch) |b| {
-        const dst = if (keep_branch[b]) &kept_ops else &skipped_ops;
-        for (branch_ops[b].items) |op| try dst.append(aa, op);
-    }
     try applyAllParking(aa, &target_driver, &target_doc, kept_ops.items);
     const target_snap = try target_doc.snapshotAlloc(aa);
 
-    var skip = try skipSetForOps(aa, skipped_ops.items);
-    defer skip.deinit();
-    var derived = try head_snap.rewindAlloc(aa, &skip, target_snap.version);
+    var derived = try restored.snapshotAlloc(aa);
     defer derived.deinit();
     try expectSnapshotsEq(&target_snap, &derived);
     _ = &base_hidden;
 }
 
-test "snapshot rewind filters branches by causal membership" {
+test "unified unapply filters branches by causal membership" {
     const full = fullSweep();
     const seeds: u64 = if (full) 40 else 10;
     var seed: u64 = 1;
@@ -893,5 +907,132 @@ test "convergence: multi-op units share one rank (seed sweep)" {
     var seed: u64 = 1;
     while (seed <= seeds) : (seed += 1) {
         try unitNetwork(seed, steps);
+    }
+}
+
+/// Record an address and the rendered text after every random local edit,
+/// then verify at the end that `renderAt` reproduces each historical text
+/// without mutating the document.
+fn renderAtHistoryFuzz(seed: u64, n_steps: usize) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+
+    var doc = try Doc.init(std.testing.allocator, 1, @intCast(n_steps + 64));
+    defer doc.deinit();
+    var hidden = std.ArrayListUnmanaged(EventId).empty;
+
+    var addrs = std.ArrayListUnmanaged(doc_mod.Address).empty;
+    defer for (addrs.items) |*a| a.deinit();
+    var texts = std.ArrayListUnmanaged([]const u16).empty;
+
+    try addrs.append(aa, try doc.addrOf(null, null));
+    try texts.append(aa, try doc.renderAlloc(aa));
+    for (0..n_steps) |_| {
+        _ = try randomLocalOp(aa, &doc, &hidden, rand);
+        try addrs.append(aa, try doc.addrOf(null, null));
+        try texts.append(aa, try doc.renderAlloc(aa));
+    }
+
+    for (addrs.items, texts.items) |*addr, text| {
+        const got = try doc.renderAtAlloc(std.testing.allocator, addr, null, null);
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualSlices(u16, text, got);
+    }
+
+    // The current address matches the current text and the visible count.
+    var current = try doc.addrOf(null, null);
+    defer current.deinit();
+    const cur_text = try doc.renderAtAlloc(std.testing.allocator, &current, null, null);
+    defer std.testing.allocator.free(cur_text);
+    try std.testing.expectEqualSlices(u16, texts.items[texts.items.len - 1], cur_text);
+    try std.testing.expectEqual(doc.visibleLength(), @as(u32, @intCast(cur_text.len)));
+}
+
+test "renderAt reproduces every historical address (seed sweep)" {
+    const full = fullSweep();
+    const seeds: u64 = if (full) 40 else 12;
+    const steps: usize = if (full) 120 else 40;
+    var seed: u64 = 1;
+    while (seed <= seeds) : (seed += 1) {
+        try renderAtHistoryFuzz(seed, steps);
+    }
+}
+
+/// Concurrent branches each record historical addresses; after merging every
+/// branch into one head (scrambled arrival), `renderAt` at each branch address
+/// must reproduce that branch's text. Addresses are causal views, not a key
+/// prefix, and branches from distinct replicas never include each other's ops.
+fn renderAtBranchesFuzz(seed: u64) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+
+    var base_doc = try Doc.init(std.testing.allocator, 1, 128);
+    defer base_doc.deinit();
+    const base_text = [_]u16{ 'b', 'a', 's', 'e' };
+    _ = try base_doc.localInsert(0, &base_text);
+    const base_snap = try base_doc.snapshotAlloc(aa);
+
+    const n_branch = 4;
+    const per_branch = 5;
+    var branch_ops: [n_branch]std.ArrayListUnmanaged(Op) = undefined;
+    var branch_addrs: [n_branch]std.ArrayListUnmanaged(doc_mod.Address) = undefined;
+    var branch_texts: [n_branch]std.ArrayListUnmanaged([]const u16) = undefined;
+    defer for (0..n_branch) |b| {
+        for (branch_addrs[b].items) |*a| a.deinit();
+        branch_ops[b].deinit(aa);
+        branch_addrs[b].deinit(aa);
+        branch_texts[b].deinit(aa);
+    };
+    for (0..n_branch) |b| {
+        branch_ops[b] = .empty;
+        branch_addrs[b] = .empty;
+        branch_texts[b] = .empty;
+        var d = try Doc.fromSnapshot(std.testing.allocator, &base_snap, @intCast(b + 2));
+        defer d.deinit();
+        var hidden = std.ArrayListUnmanaged(EventId).empty;
+        // The base state itself is a valid historical view.
+        try branch_addrs[b].append(aa, try d.addrOf(null, null));
+        try branch_texts[b].append(aa, try d.renderAlloc(aa));
+        for (0..per_branch) |_| {
+            const op = try randomLocalOp(aa, &d, &hidden, rand);
+            try branch_ops[b].append(aa, op);
+            try branch_addrs[b].append(aa, try d.addrOf(null, null));
+            try branch_texts[b].append(aa, try d.renderAlloc(aa));
+        }
+    }
+
+    // Merge every branch op into one head in scrambled arrival order.
+    var head = try Doc.fromSnapshot(std.testing.allocator, &base_snap, 20);
+    defer head.deinit();
+    var driver = Driver.init(aa);
+    defer driver.deinit();
+    var scrambled = std.ArrayListUnmanaged(Op).empty;
+    for (0..n_branch) |b| for (branch_ops[b].items) |op| try scrambled.append(aa, op);
+    rand.shuffle(Op, scrambled.items);
+    try applyAllParking(aa, &driver, &head, scrambled.items);
+
+    for (0..n_branch) |b| {
+        for (branch_addrs[b].items, branch_texts[b].items) |*addr, text| {
+            const got = try head.renderAtAlloc(std.testing.allocator, addr, null, null);
+            defer std.testing.allocator.free(got);
+            try std.testing.expectEqualSlices(u16, text, got);
+        }
+    }
+}
+
+test "renderAt reproduces branch views on a merged head (seed sweep)" {
+    const full = fullSweep();
+    const seeds: u64 = if (full) 30 else 8;
+    var seed: u64 = 1;
+    while (seed <= seeds) : (seed += 1) {
+        try renderAtBranchesFuzz(seed);
     }
 }
