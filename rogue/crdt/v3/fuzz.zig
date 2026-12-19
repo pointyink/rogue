@@ -635,10 +635,22 @@ fn rebaseReplayFuzz(seed: u64) !void {
     const committed = try author.snapshotAlloc(aa);
     const replay_floor_next = author.next_seq;
 
-    var offline = std.ArrayListUnmanaged(Op).empty;
+    // Offline work is a mix of single-op units and multi-op batches (one shared
+    // rank); both must replay with preserved ids and unit grouping.
+    var offline_units = std.ArrayListUnmanaged([]const Op).empty;
     for (0..offline_steps) |_| {
-        const op = try randomLocalOp(aa, &author, &hidden_author, rand);
-        try offline.append(aa, op);
+        if (rand.uintLessThan(u8, 2) == 0) {
+            const unit = randomUnit(aa, &author, &hidden_author, rand) catch |err| switch (err) {
+                error.EmptyUnit => continue,
+                else => return err,
+            };
+            try offline_units.append(aa, unit.ops);
+        } else {
+            const op = try randomLocalOp(aa, &author, &hidden_author, rand);
+            const one = try aa.alloc(Op, 1);
+            one[0] = op;
+            try offline_units.append(aa, one);
+        }
     }
 
     // Remote replica advances the head from the committed snapshot.
@@ -651,20 +663,16 @@ fn rebaseReplayFuzz(seed: u64) !void {
 
     var sandbox = try Doc.fromSnapshotForReplay(std.testing.allocator, &head_snap, 1, replay_floor_next);
     defer sandbox.deinit();
-    var replayed = std.ArrayListUnmanaged(Op).empty;
-    for (offline.items) |*old| {
-        const new_op = try sandbox.replayPreservingId(old);
-        try std.testing.expect(new_op.id().eql(old.id()));
-        try replayed.append(aa, new_op);
-    }
-
     var remote_view = try Doc.fromSnapshot(std.testing.allocator, &head_snap, 3);
     defer remote_view.deinit();
-    var rv_driver = Driver.init(aa);
-    defer rv_driver.deinit();
-    for (replayed.items) |*op| {
-        const ok = try rv_driver.apply(&remote_view, op);
-        if (!ok) return error.UnexpectedPark;
+    for (offline_units.items) |old_ops| {
+        const new_ops = try sandbox.replayUnitPreservingIds(aa, old_ops);
+        try std.testing.expectEqual(old_ops.len, new_ops.len);
+        try std.testing.expectEqual(new_ops[0].rank(), new_ops[new_ops.len - 1].rank());
+        for (new_ops, old_ops) |new_op, old_op| {
+            try std.testing.expect(new_op.id().eql(old_op.id()));
+        }
+        try std.testing.expectEqual(@as(u32, @intCast(new_ops.len)), try remote_view.apply(MultiOp.init(new_ops)));
     }
 
     const a = try sandbox.snapshotAlloc(aa);

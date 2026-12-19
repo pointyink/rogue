@@ -7,8 +7,9 @@ pub const EventId = ids.EventId;
 /// One payload: the ops of a single user action, applied and rolled back
 /// together. This is a *type*, not a slice, so a bare `[]const Op` cannot be
 /// passed by mistake — one payload is one unit, the way a v2 multi-op was one
-/// group. The unit's identity is its first op: a local action mints consecutive
-/// seqs under one replica, so the lowest seq names the action (v2's group id).
+/// group. The unit is one event-graph node: all ops share one replica and one
+/// rank, with dense seqs ordering the ops inside it. The unit's identity is its
+/// first op (lowest seq).
 pub const MultiOp = struct {
     ops: []const Op,
 
@@ -164,6 +165,24 @@ pub const Frontier = struct { replica: u16, seq: u32, rank: u32 };
 /// Canonical key comparison: rank, then replica, then seq.
 fn keyCompare(ra: u32, rep_a: u16, sa: u32, rb: u32, rep_b: u16, sb: u32) std.math.Order {
     return ids.compare(ra, sa, rep_a, rb, sb, rep_b);
+}
+
+/// A unit is one event-graph node: all its ops come from one replica, share one
+/// rank, and their dense seqs are non-decreasing (equal only for a same-id
+/// duplicate). Anything else is a malformed multi-op, not an ordering event.
+fn validateUnitShape(ops: []const Op) !void {
+    if (ops.len <= 1) return;
+    const first = ops[0];
+    const rank = first.rank();
+    const rep = first.id().replica;
+    var prev_seq = first.id().seq;
+    var i: usize = 1;
+    while (i < ops.len) : (i += 1) {
+        const op = &ops[i];
+        if (op.rank() != rank or op.id().replica != rep) return error.InvalidOp;
+        if (op.id().seq < prev_seq) return error.InvalidOp;
+        prev_seq = op.id().seq;
+    }
 }
 
 /// A contiguous range of consumed seqs to exclude from a snapshot. An insert
@@ -1015,6 +1034,43 @@ pub const Doc = struct {
         return new_op;
     }
 
+    /// Re-emit a whole original unit with the same ids/content, fresh deps and
+    /// one shared fresh rank, then apply it as one unit. This is the rebase
+    /// path for multi-op payloads: ids stay dense from the confirmed floor and
+    /// the unit keeps its grouping/rank sharing. Returns an owned op slice
+    /// (caller frees with `allocator.free`); errors leave the doc and next_seq
+    /// untouched.
+    pub fn replayUnitPreservingIds(
+        self: *Doc,
+        allocator: std.mem.Allocator,
+        old_ops: []const Op,
+    ) ![]Op {
+        if (old_ops.len == 0) return error.InvalidOp;
+        const old_rank = old_ops[0].rank();
+        for (old_ops) |*old| {
+            if (old.id().replica != self.replica) return error.WrongReplica;
+            if (old.rank() != old_rank) return error.InvalidOp;
+        }
+        var batch: Batch = undefined;
+        self.beginBatch(&batch);
+        defer self.abortBatch(&batch);
+        const out = try allocator.alloc(Op, old_ops.len);
+        errdefer allocator.free(out);
+        for (old_ops, 0..) |*old, i| {
+            if (old.id().seq != batch.next_seq) return error.InvalidReplayId;
+            out[i] = switch (old.*) {
+                .insert => |o| .{ .insert = try self.pushInsertLike(&batch, o) },
+                .hide => |o| .{ .hide = try self.pushVisLike(&batch, .hide, o) },
+                .show => |o| .{ .show = try self.pushVisLike(&batch, .show, o) },
+            };
+        }
+        try validateUnitShape(out);
+        const applied = try self.apply(MultiOp.init(out));
+        std.debug.assert(applied == out.len);
+        self.next_seq = batch.next_seq;
+        return out;
+    }
+
     /// Apply one op as its own unit (the local-edit fast path): reserves the
     /// unit boundary before mutating, records it only if the op applied.
     fn applyUnit(self: *Doc, op: *const Op) !bool {
@@ -1082,6 +1138,7 @@ pub const Doc = struct {
     /// op in the batch is skipped, not counted — and on any error the document is
     /// restored exactly, so a payload is all-or-nothing.
     pub fn apply(self: *Doc, multi: MultiOp) !u32 {
+        try validateUnitShape(multi.ops);
         try self.unit_ends.ensureUnusedCapacity(self.allocator, 1);
         // A payload lands atomically, so both ends applied means the whole unit
         // did. The tail check is required, not paranoid: `unapply(n)` is
@@ -2848,7 +2905,7 @@ test "a batch applies all-or-nothing" {
 
     var orphan = InsertOp{
         .id = .{ .replica = 9, .seq = 2 },
-        .rank = 3,
+        .rank = 2,
         .anchor = first.id,
         .text = &[_]u16{'y'},
     };
@@ -2980,25 +3037,38 @@ test "op bounds name the region a payload changes" {
 
 test "redelivery after a partial unapply re-applies the missing ops" {
     // `unapply(n)` is event-granular, so a payload can be left half-applied.
-    // The redelivery fast path used to assume "first op applied means the unit
-    // landed" and silently dropped the tail.
-    var author = try Doc.init(std.testing.allocator, 1, 64);
-    defer author.deinit();
-    const op1 = try author.localInsert(0, &[_]u16{'a'});
-    const op2 = try author.localInsert(1, &[_]u16{'x'});
-    const batch = [_]Op{ .{ .insert = op1 }, .{ .insert = op2 } };
+    // Build a real multi-op unit (shared rank, dense seqs) at the tail.
+    var base = try Doc.init(std.testing.allocator, 1, 64);
+    defer base.deinit();
+    const anchor = try base.localInsert(0, &[_]u16{'a'});
 
-    var other = try Doc.init(std.testing.allocator, 2, 64);
-    defer other.deinit();
-    try std.testing.expectEqual(@as(u32, 2), try other.apply(MultiOp.init(&batch)));
-    try expectRender(&other, "ax");
+    var first = InsertOp{
+        .id = .{ .replica = 9, .seq = 1 },
+        .rank = 2,
+        .anchor = anchor.id,
+        .text = &[_]u16{'x'},
+    };
+    first.deps[0] = anchor.id;
+    first.deps_len = 1;
+    var second = InsertOp{
+        .id = .{ .replica = 9, .seq = 2 },
+        .rank = 2,
+        .anchor = first.id,
+        .text = &[_]u16{'y'},
+    };
+    second.deps[0] = first.id;
+    second.deps_len = 1;
+    const unit = [_]Op{ .{ .insert = first }, .{ .insert = second } };
 
-    try std.testing.expectEqual(@as(u32, 1), try other.unapply(1));
-    try expectRender(&other, "a");
+    try std.testing.expectEqual(@as(u32, 2), try base.apply(MultiOp.init(&unit)));
+    try expectRender(&base, "axy");
 
-    // The same payload must put op2 back.
-    try std.testing.expectEqual(@as(u32, 1), try other.apply(MultiOp.init(&batch)));
-    try expectRender(&other, "ax");
+    try std.testing.expectEqual(@as(u32, 1), try base.unapply(1));
+    try expectRender(&base, "ax");
+
+    // The same payload must put the second op back.
+    try std.testing.expectEqual(@as(u32, 1), try base.apply(MultiOp.init(&unit)));
+    try expectRender(&base, "axy");
 }
 
 test "op bounds reject a target length past the run" {
@@ -3351,14 +3421,14 @@ test "apply enforces canonical order and rolls back an out-of-order batch" {
     try std.testing.expectEqual(applied_before, d.appliedCount());
     try expectRender(&d, "ay");
 
-    // Multi-op batch all-or-nothing: first op applies, second is out of order.
+    // A unit is one node: mixed-rank / mixed-replica batches are malformed.
     var d2 = try Doc.init(std.testing.allocator, 1, 64);
     defer d2.deinit();
     _ = try d2.apply(MultiOp.init(&.{.{ .insert = base }}));
     var before2 = try d2.snapshotAlloc(std.testing.allocator);
     defer before2.deinit();
     try std.testing.expectError(
-        error.OutOfOrder,
+        error.InvalidOp,
         d2.apply(MultiOp.init(&.{ .{ .insert = cy }, .{ .insert = bx } })),
     );
     var after2 = try d2.snapshotAlloc(std.testing.allocator);
@@ -3882,4 +3952,106 @@ test "fromSnapshot refuses a replica that appears only in dominated history" {
     var fresh = try Doc.fromSnapshot(std.testing.allocator, &snap, 9);
     defer fresh.deinit();
     try expectRender(&fresh, "ab");
+}
+
+test "a unit rejects mixed ranks, replicas or decreasing seq" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const base = try doc.localInsert(0, &[_]u16{'a'});
+    var before = try doc.snapshotAlloc(std.testing.allocator);
+    defer before.deinit();
+
+    var a = InsertOp{ .id = .{ .replica = 2, .seq = 1 }, .rank = 2, .anchor = base.id, .text = &[_]u16{'x'} };
+    a.deps[0] = base.id;
+    a.deps_len = 1;
+    var b = InsertOp{ .id = .{ .replica = 2, .seq = 2 }, .rank = 3, .anchor = a.id, .text = &[_]u16{'y'} };
+    b.deps[0] = a.id;
+    b.deps_len = 1;
+    // Mixed rank.
+    try std.testing.expectError(error.InvalidOp, doc.apply(MultiOp.init(&.{ .{ .insert = a }, .{ .insert = b } })));
+
+    // Mixed replica (same rank).
+    b.rank = 2;
+    b.id.replica = 3;
+    try std.testing.expectError(error.InvalidOp, doc.apply(MultiOp.init(&.{ .{ .insert = a }, .{ .insert = b } })));
+
+    // Same replica/rank but decreasing seq.
+    b.id.replica = 2;
+    b.id.seq = 0;
+    b.deps_len = 0;
+    try std.testing.expectError(error.InvalidOp, doc.apply(MultiOp.init(&.{ .{ .insert = a }, .{ .insert = b } })));
+
+    var after = try doc.snapshotAlloc(std.testing.allocator);
+    defer after.deinit();
+    try expectSnapshotEq(&before, &after);
+}
+
+test "replayUnitPreservingIds rebases a multi-op unit with one shared rank" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var author = try Doc.init(std.testing.allocator, 1, 64);
+    defer author.deinit();
+    _ = try author.localInsert(0, &[_]u16{ 'a', 'b' });
+    const floor_next = author.next_seq; // 3: committed insert consumed seqs 1..2
+    const committed = try author.snapshotAlloc(aa);
+
+    // Offline multi-op unit: insert X after a + hide original b.
+    var batch: Doc.Batch = undefined;
+    author.beginBatch(&batch);
+    defer author.abortBatch(&batch);
+    const ins_x = try author.insert(&batch, 1, &[_]u16{'X'});
+    var tbuf: [4]Target = undefined;
+    const hide_b = try author.hide(&batch, 1, 1, &tbuf);
+    try std.testing.expectEqual(@as(u32, 2), ins_x.rank);
+    try std.testing.expectEqual(ins_x.rank, hide_b.rank);
+    const old_unit = [_]Op{ .{ .insert = ins_x }, .{ .hide = hide_b } };
+    try std.testing.expectEqual(@as(u32, 2), try author.commitBatch(&batch));
+
+    // Head snapshot: committed state plus a remote edit from replica 2.
+    var head = try Doc.fromSnapshot(std.testing.allocator, &committed, 2);
+    defer head.deinit();
+    const rt = try aa.dupe(u16, &[_]u16{'R'});
+    _ = try head.localInsert(head.visibleLength(), rt);
+    const head_snap = try head.snapshotAlloc(aa);
+
+    var sandbox = try Doc.fromSnapshotForReplay(std.testing.allocator, &head_snap, 1, floor_next);
+    defer sandbox.deinit();
+
+    // Whole-unit replay: ids preserved, one shared fresh rank, fresh deps.
+    const replayed = try sandbox.replayUnitPreservingIds(aa, &old_unit);
+    try std.testing.expectEqual(@as(usize, 2), replayed.len);
+    try std.testing.expect(replayed[0].id().eql(ins_x.id));
+    try std.testing.expect(replayed[1].id().eql(hide_b.id));
+    try std.testing.expectEqual(replayed[0].rank(), replayed[1].rank());
+    try std.testing.expect(replayed[0].rank() > ins_x.rank);
+    try std.testing.expect(replayed[0].insert.deps_len > 0);
+    try std.testing.expectEqual(@as(u32, floor_next + 2), sandbox.next_seq);
+
+    // Applying the replayed unit as one MultiOp to a fresh replica from the head
+    // reproduces the sandbox state.
+    var remote = try Doc.fromSnapshot(std.testing.allocator, &head_snap, 9);
+    defer remote.deinit();
+    try std.testing.expectEqual(@as(u32, 2), try remote.apply(MultiOp.init(replayed)));
+    const sand_snap = try sandbox.snapshotAlloc(aa);
+    const rem_snap = try remote.snapshotAlloc(aa);
+    try expectSnapshotStateEq(&sand_snap, &rem_snap);
+
+    // Atomic unit errors leave next_seq and state untouched.
+    const before_sandbox = try sandbox.snapshotAlloc(aa);
+    const short = [_]Op{.{ .insert = ins_x }};
+    _ = try std.testing.expectError(error.InvalidReplayId, sandbox.replayUnitPreservingIds(aa, &short));
+    var bad_rank = [_]Op{ old_unit[0], old_unit[1] };
+    bad_rank[1].hide.rank += 1;
+    try std.testing.expectError(error.InvalidOp, sandbox.replayUnitPreservingIds(aa, &bad_rank));
+    try std.testing.expectEqual(@as(u32, floor_next + 2), sandbox.next_seq);
+
+    var wrong_replica = old_unit;
+    wrong_replica[0].insert.id.replica = 2;
+    wrong_replica[1].hide.id.replica = 2;
+    try std.testing.expectError(error.WrongReplica, sandbox.replayUnitPreservingIds(aa, &wrong_replica));
+
+    const after_sandbox = try sandbox.snapshotAlloc(aa);
+    try expectSnapshotStateEq(&before_sandbox, &after_sandbox);
 }
