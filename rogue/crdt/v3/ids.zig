@@ -1,7 +1,7 @@
 const std = @import("std");
 
 /// v3 identity: a dense per-replica sequence. The serialized order key is
-/// (rank, seq, replica); rank is a Lamport height shipped with the op.
+/// (rank, replica, seq); rank is a Lamport height shipped with the op.
 pub const EventId = struct {
     replica: u16,
     seq: u32,

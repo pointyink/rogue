@@ -1624,7 +1624,7 @@ export async function createRogueNode({
   function cmpGid(a, b) {
     // v3 gids carry the op rank and order by (rank, replica, seq); v2 gids have
     // no rank and order by (seq, replica).
-    if (a.rank !== undefined) return (a.rank ?? 0) - (b.rank ?? 0) || a.replica - b.replica || a.seq - b.seq;
+    if (a.rank !== undefined && b.rank !== undefined) return a.rank - b.rank || a.replica - b.replica || a.seq - b.seq;
     return a.seq - b.seq || a.replica - b.replica;
   }
 

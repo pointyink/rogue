@@ -1194,9 +1194,12 @@ pub const Doc = struct {
         const range = self.unitRange(idx);
         var step = try self.mintStep(range.start, range.end, true);
 
-        // Next unit: contains the least self-op strictly after `c`.
+        // Next *unit*: the least self-op strictly after `c` that is not part of
+        // the unit just redone (its other ops are also > c; taking one of them
+        // would resolve back to the same unit and the cursor would never move).
         var next_op: ?EventId = null;
-        for (self.applied_log.items) |r2| {
+        for (self.applied_log.items, 0..) |r2, i| {
+            if (i >= range.start and i < range.end) continue;
             const id = recordId(r2);
             if (id.replica != self.replica) continue;
             if (!self.orderAfter(id, c)) continue;
@@ -2616,4 +2619,78 @@ test "undo skips a peer op whose rank sits between two self-ops" {
     try std.testing.expectEqual(o1.id, s2.cursor.?);
     _ = try a.apply(MultiOp.one(&s2.ops[0]));
     try expectRender(&a, "B");
+}
+
+test "redo advances past a multi-op unit (replace = hide+insert)" {
+    var a = try Doc.init(std.testing.allocator, 1, 64);
+    defer a.deinit();
+    _ = try a.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
+
+    // A replace: hide 'b' + insert 'X' in one unit.
+    var targets: [4]Target = undefined;
+    var b2: Doc.Batch = undefined;
+    a.beginBatch(&b2);
+    const hid = try a.hide(&b2, 1, 1, &targets);
+    const ins = try a.insert(&b2, 1, &[_]u16{'X'});
+    try std.testing.expectEqual(@as(u32, 2), try a.commitBatch(&b2));
+    try expectRender(&a, "aXc");
+
+    // Undo the unit: both ops are compensated in one payload, applied by hand.
+    var u = (try a.undoOp(null)) orelse return error.NoUndo;
+    defer a.freeStep(&u);
+    try std.testing.expectEqual(@as(usize, 2), u.ops.len);
+    _ = try a.apply(MultiOp.init(u.ops));
+    try expectRender(&a, "abc");
+
+    // Redo the unit: re-applies both ops and advances past it. The next unit is
+    // the undo's own compensation (the oscillation sync.js bounds with
+    // undoDepth), never the unit just redone.
+    var r = (try a.redoOp(u.cursor)) orelse return error.NoRedo;
+    defer a.freeStep(&r);
+    _ = try a.apply(MultiOp.init(r.ops));
+    try expectRender(&a, "aXc");
+    try std.testing.expect(r.cursor != null);
+    try std.testing.expect(!r.cursor.?.eql(u.cursor.?));
+
+    _ = hid;
+    _ = ins;
+}
+
+test "two multi-op units undo and redo in order" {
+    var a = try Doc.init(std.testing.allocator, 1, 64);
+    defer a.deinit();
+    _ = try a.localInsert(0, &[_]u16{ 'a', 'b', 'c', 'd' });
+    var targets: [4]Target = undefined;
+
+    // Two replaces: 'b' -> 'X', 'd' -> 'Y' (each one 2-op unit).
+    var batch1: Doc.Batch = undefined;
+    a.beginBatch(&batch1);
+    _ = try a.hide(&batch1, 1, 1, &targets);
+    _ = try a.insert(&batch1, 1, &[_]u16{'X'});
+    _ = try a.commitBatch(&batch1);
+    var batch2: Doc.Batch = undefined;
+    a.beginBatch(&batch2);
+    _ = try a.hide(&batch2, 3, 1, &targets); // 'd' is index 3 in "aXcd"
+    _ = try a.insert(&batch2, 3, &[_]u16{'Y'});
+    _ = try a.commitBatch(&batch2);
+    try expectRender(&a, "aXcY");
+
+    var s1 = (try a.undoOp(null)) orelse return error.NoUndo;
+    defer a.freeStep(&s1);
+    _ = try a.apply(MultiOp.init(s1.ops));
+    try expectRender(&a, "aXcd");
+    var s2 = (try a.undoOp(s1.cursor)) orelse return error.NoUndo2;
+    defer a.freeStep(&s2);
+    _ = try a.apply(MultiOp.init(s2.ops));
+    try expectRender(&a, "abcd");
+
+    var r1 = (try a.redoOp(s2.cursor)) orelse return error.NoRedo;
+    defer a.freeStep(&r1);
+    _ = try a.apply(MultiOp.init(r1.ops));
+    try expectRender(&a, "aXcd");
+    try std.testing.expect(r1.cursor != null);
+    var r2 = (try a.redoOp(r1.cursor)) orelse return error.NoRedo2;
+    defer a.freeStep(&r2);
+    _ = try a.apply(MultiOp.init(r2.ops));
+    try expectRender(&a, "aXcY");
 }
