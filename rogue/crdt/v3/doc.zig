@@ -4052,6 +4052,40 @@ test "replayUnitPreservingIds rebases a multi-op unit with one shared rank" {
     wrong_replica[1].hide.id.replica = 2;
     try std.testing.expectError(error.WrongReplica, sandbox.replayUnitPreservingIds(aa, &wrong_replica));
 
+    // Mid-unit failure (second op's target missing) rolls back the first op and
+    // leaves next_seq untouched.
+    var bad_anchor = InsertOp{
+        .id = .{ .replica = 1, .seq = sandbox.next_seq },
+        .rank = 3,
+        .anchor = .{ .replica = 9, .seq = 9 },
+        .text = &[_]u16{'q'},
+    };
+    bad_anchor.deps_len = 0;
+    try std.testing.expectError(
+        error.MissingAnchor,
+        sandbox.replayUnitPreservingIds(aa, &[_]Op{.{ .insert = bad_anchor }}),
+    );
+    var mid_fail_ins = InsertOp{
+        .id = .{ .replica = 1, .seq = sandbox.next_seq },
+        .rank = 3,
+        .anchor = null,
+        .text = &[_]u16{'q'},
+    };
+    mid_fail_ins.deps_len = 0;
+    const missing_target = [_]Target{.{ .id = .{ .replica = 9, .seq = 9 }, .len = 1 }};
+    var mid_fail_hide = VisOp{
+        .id = .{ .replica = 1, .seq = sandbox.next_seq + 1 },
+        .rank = 3,
+        .targets = &missing_target,
+    };
+    mid_fail_hide.deps[0] = mid_fail_ins.id;
+    mid_fail_hide.deps_len = 1;
+    try std.testing.expectError(
+        error.MissingTarget,
+        sandbox.replayUnitPreservingIds(aa, &[_]Op{ .{ .insert = mid_fail_ins }, .{ .hide = mid_fail_hide } }),
+    );
+    try std.testing.expectEqual(@as(u32, floor_next + 2), sandbox.next_seq);
+
     const after_sandbox = try sandbox.snapshotAlloc(aa);
     try expectSnapshotStateEq(&before_sandbox, &after_sandbox);
 }
