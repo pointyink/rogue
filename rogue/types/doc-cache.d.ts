@@ -6,12 +6,15 @@
  * `own` marks an op this client authored, so bootstrap can tell which cached
  * ops it may have to re-send (see `cachedRows`).
  * @param {string} docId
- * @param {Uint8Array} payload multi_op_v0 binary as emitted by the CRDT
- * @param {{ own?: boolean }} [opts]
+ * @param {Uint8Array} payload multi_op_v0 (v2) or first-frame v3 payload
+ * @param {{ own?: boolean, format?: 'v2' | 'v3', envReplica?: number, envSeq?: number }} [opts]
  * @returns {Promise<void>}
  */
 export function cacheOp(docId: string, payload: Uint8Array, opts?: {
     own?: boolean;
+    format?: "v2" | "v3";
+    envReplica?: number;
+    envSeq?: number;
 }): Promise<void>;
 /**
  * The highest cached seq per replica — the `since` a client should ask from.
@@ -22,6 +25,14 @@ export function cacheOp(docId: string, payload: Uint8Array, opts?: {
  */
 export function maxSeqPerReplica(docId: string): Promise<Record<string, number>>;
 /**
+ * Highest cached v3 envelope seq per envelope replica. Used as the dense-floor
+ * `since` for v3 sync; rows without envelope provenance (offline-own rows) are
+ * ignored (they are replayed from the pending queue instead).
+ * @param {string} docId
+ * @returns {Promise<Record<string, number>>}
+ */
+export function maxEnvSeqPerReplica(docId: string): Promise<Record<string, number>>;
+/**
  * How many cached ops this doc has per replica — the client's half of the
  * server's `sync_counts` report. A server count above this one means an op never
  * arrived, which `since` (a per-replica maximum) cannot show.
@@ -30,15 +41,19 @@ export function maxSeqPerReplica(docId: string): Promise<Record<string, number>>
  */
 export function countPerReplica(docId: string): Promise<Record<string, number>>;
 /**
- * Every cached op for a doc, with its provenance, in canonical (seq, replica)
- * order — the order to replay into a fresh CRDT.
+ * Every cached op for a doc, with its provenance, in canonical order (v2:
+ * `(seq, replica)`; v3: `(rank, replica, seq)`).
  * @param {string} docId
- * @returns {Promise<Array<{ payload: Uint8Array, own: boolean, acked: boolean }>>}
+ * @returns {Promise<Array<{ payload: Uint8Array, own: boolean, acked: boolean, format?: 'v2' | 'v3', rank?: number, envReplica?: number, envSeq?: number }>>}
  */
 export function cachedRows(docId: string): Promise<Array<{
     payload: Uint8Array;
     own: boolean;
     acked: boolean;
+    format?: "v2" | "v3";
+    rank?: number;
+    envReplica?: number;
+    envSeq?: number;
 }>>;
 /**
  * Return every cached op for a doc, in canonical (seq, replica) order — the

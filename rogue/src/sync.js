@@ -95,9 +95,12 @@ export function nodeSpan(rope, node) {
  *   random u16). Override it to keep a stable identity across reloads — per-author
  *   undo, presence, and cursor attribution key off it — or to coordinate ids
  *   server-side so concurrent replicas never collide (the u16 space is ~65k).
- * @property {typeof import('./v2/engine.js').createV2Engine} [createEngine] The
- *   engine factory. Defaults to v2; pass v3's to run a v3 document. One document
- *   is one format — never mix engines within a doc.
+ * @property {'v2' | 'v3'} [format] Wire/engine format for this doc (default
+ *   `v2`). Chooses the v3 engine automatically when no `createEngine` is given;
+ *   one document is one format — never mix engines within a doc.
+ * @property {(options: { replica: number, capacity?: number, onError?: (err: { type: number, name: string }) => void }) => Promise<any>} [createEngine] The
+ *   engine factory. Defaults to the engine for `format`; pass a custom one to
+ *   override. One document is one format — never mix engines within a doc.
  * @property {(payload: Uint8Array) => void} [onCommit]
  * @property {number} [maxOpBytes = 8388608] Hard cap on a single committed op
  *   batch (one edit = one wire frame). An edit whose inserts exceed this is
@@ -231,6 +234,12 @@ export function nodeSpan(rope, node) {
  *   assertConsistent: () => { ok: boolean, crdt: string, dom: string },
  *   crdt: import('./comments.js').CrdtSurface,
  *   rope: import('./dom_rope.js').DomRope,
+ *   snapshot: () => Uint8Array | null,
+ *   restore: (bytes: Uint8Array) => boolean,
+ *   loadHistory: (bytes: Uint8Array) => number | false,
+ *   unapply: (events: number) => number | false,
+ *   addrOf: (startId?: string, endId?: string) => string | null,
+ *   renderAt: (addr: string, startId?: string, endId?: string) => string | null,
  *   destroy: () => void,
  * }} RogueNode
  */
@@ -261,11 +270,14 @@ export async function createRogueNode({
   unwrapNode = defaultUnwrapNode,
   opaqueNode = defaultOpaqueNode,
   validateHtml = validHtml,
-  createEngine = createV2Engine,
+  format = 'v2',
+  createEngine,
 }) {
   // The engine is injected: v2 by default, v3 behind the same surface once the
   // ported fuzz and the e2e trio are green against it. One doc is one format.
-  const engine = await createEngine({
+  const engineFactory =
+    createEngine ?? (format === 'v3' ? (await import('./v3/engine.js')).createEngine : createV2Engine)
+  const engine = await engineFactory({
     onError,
     replica: replicaId,
     capacity: 1 << 16,
@@ -2144,6 +2156,59 @@ export async function createRogueNode({
 
     /** Applied op payloads, in application order, for diagnosis/export. O(n). */
     exportOps,
+
+    // ── v3 snapshot / history / historical-view surface ────────────────────
+    /** Serialize the full v3 document, or null when the active engine has no
+     *  snapshot support (v2). */
+    snapshot() {
+      return typeof engine.snapshot === 'function' ? engine.snapshot() : null
+    },
+
+    /** Replace the document with a v3 snapshot, resetting the shell's applied
+     *  ledger/undo state. Returns false when unsupported or malformed. */
+    restore(/** @type {Uint8Array} */ bytes) {
+      if (typeof engine.restore !== 'function') return false
+      if (!engine.restore(bytes)) return false
+      appliedGroups.length = 0;
+      appliedBytes = 0;
+      appliedKeys.clear();
+      maxGid = null;
+      rejected.clear();
+      skipped.clear();
+      cursorIds = null;
+      ca = null;
+      undoDepth = 0;
+      if (!loading) dom.fullRender();
+      return true;
+    },
+
+    /** Load snapshot-origin ops (concatenated v3 frames) so `unapply` can cross
+     *  the restored snapshot boundary. */
+    loadHistory(/** @type {Uint8Array} */ bytes) {
+      return typeof engine.loadHistory === 'function' ? engine.loadHistory(bytes) : false;
+    },
+
+    /** Un-apply exactly `events` applied events (low-level replay primitive). */
+    unapply(/** @type {number} */ events) {
+      return typeof engine.unapply === 'function' ? engine.unapply(events) : false;
+    },
+
+    /** Content address of the doc/range as JSON, or null (v2 / stale).
+     *  @param {string} [startId]
+     *  @param {string} [endId]
+     *  @returns {string | null} */
+    addrOf(startId, endId) {
+      return typeof engine.addrOf === 'function' ? engine.addrOf(startId, endId) : null;
+    },
+
+    /** Read-only historical render at a content address.
+     *  @param {string} addr
+     *  @param {string} [startId]
+     *  @param {string} [endId]
+     *  @returns {string | null} */
+    renderAt(addr, startId, endId) {
+      return typeof engine.renderAt === 'function' ? engine.renderAt(addr, startId, endId) : null;
+    },
 
     /** Compare the CRDT render against the live DOM on demand. O(n). */
     assertConsistent: checkConsistent,

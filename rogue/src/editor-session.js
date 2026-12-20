@@ -69,6 +69,9 @@ function withTimeout(p, ms, fallback) {
  *   getToken?: () => Promise<string>,
  *   isNewDoc?: boolean,
  *   readOnly?: boolean,
+ *   format?: 'v2' | 'v3',
+ *   createEngine?: (options: { replica: number, capacity?: number, onError?: (err: { type: number, name: string }) => void }) => Promise<any> | any,
+ *   onSyncState?: (state: any) => void,
  *   onStatus?: (status: import('./sync-client.js').SyncStatus) => void,
  *   onProgress?: (progress: number) => void,
  *   onReady?: () => void,
@@ -132,6 +135,9 @@ export async function createEditorSession({
   onError,
   onDocDeleted,
   onLimit,
+  onSyncState,
+  format = 'v2',
+  createEngine,
   presence: presenceOpt,
   comments: commentsOpt,
   suggestions: suggestionsOpt,
@@ -161,7 +167,7 @@ export async function createEditorSession({
   // server round-trip.
   let replicaId
   if (wsUrl && docId && getToken) {
-    replicaId = await resolveReplicaId({ docId, wsUrl, getToken, isNewDoc, readOnly })
+    replicaId = await resolveReplicaId({ docId, wsUrl, getToken, isNewDoc, readOnly, format })
   }
 
   // A previous session may already have decided this engine cannot render one of
@@ -206,6 +212,8 @@ export async function createEditorSession({
     unwrapNode,
     opaqueNode,
     replicaId,
+    format,
+    ...(createEngine ? { createEngine } : {}),
     // Editor hosts (TinyMCE/HugeRTE) run their own paste-clean pipeline before
     // the `input` event fires; the engine's own paste listener would double-insert.
     paste,
@@ -366,6 +374,9 @@ export async function createEditorSession({
       docId,
       mergeOp: node.mergeOp,
       getToken,
+      format,
+      replicaId,
+      onSyncState,
       onStatus,
       onReady: () => {
         node.endLoad()

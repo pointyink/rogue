@@ -24,7 +24,8 @@
     "src/checkpoint.js",
     "src/replica.js",
     "src/rogue_text.js",
-    "src/headless.js"
+    "src/headless.js",
+    "src/v3/snapshots.js"
   ],
   "exclude": ["src/index.js", "src/rogue.wasm.js", "src/**/*.test.js", "src/test-helpers.js"]
 }

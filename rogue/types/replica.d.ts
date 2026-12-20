@@ -29,13 +29,15 @@ export function persistedReplicaId(docId: string): number | null;
  *   getToken: () => Promise<string>,
  *   isNewDoc?: boolean,
  *   readOnly?: boolean,
+ *   format?: 'v2' | 'v3',
  * }} opts
  * @returns {Promise<number>}
  */
-export function resolveReplicaId({ docId, wsUrl, getToken, isNewDoc, readOnly }: {
+export function resolveReplicaId({ docId, wsUrl, getToken, isNewDoc, readOnly, format }: {
     docId: string;
     wsUrl: string;
     getToken: () => Promise<string>;
     isNewDoc?: boolean;
     readOnly?: boolean;
+    format?: "v2" | "v3";
 }): Promise<number>;

@@ -21,13 +21,14 @@ import {
   cacheOp,
   cachedRows,
   maxSeqPerReplica,
+  maxEnvSeqPerReplica,
   countPerReplica,
   markAcked,
   REJECT_VERSION,
   clearDoc as clearCacheDoc,
 } from './doc-cache.js'
 import { appendSince } from './checkpoint.js'
-import * as multiOpV0 from '@pointyink/serde/multi_op_v0'
+import { encodeEnvelope, decodeEnvelope, parseAddress } from './v3/envelope.js'
 import * as ackV0 from '@pointyink/serde/ack_v0'
 import * as nodeIdV0 from '@pointyink/serde/node_id_v0'
 
@@ -71,6 +72,24 @@ function groupParts(payload) {
   return { replica: id.replica_id, seq: id.sequence }
 }
 
+/** @param {Uint8Array} payload @returns {{ replica: number, seq: number } | null} */
+function groupPartsV3(payload) {
+  if (payload.byteLength < 64) return null
+  if (payload[0] !== 0x52 || payload[1] !== 0x33 || payload[2] !== 1) return null
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
+  const replica = view.getUint16(8, true)
+  const seq = view.getUint32(10, true)
+  if (replica === 0 || seq === 0) return null
+  return { replica, seq }
+}
+
+/** @param {string} url @param {string} format @returns {string} */
+function withFormatParam(url, format) {
+  if (format !== 'v3') return url
+  if (/[?&]format=/.test(url)) return url
+  return `${url}${url.includes('?') ? '&' : '?'}format=v3`
+}
+
 /**
  * Wrap a typed payload in the wire frame (disc + len + payload) and return
  * one Uint8Array suitable for WebSocket.send.
@@ -112,6 +131,9 @@ function frameVariable(disc, payload) {
  *   onDocDeleted?: (docId: string) => void,
  *   onLimit?: (info: { kind: string, level: 'warning' | 'exceeded', limit: number, used: number }) => void,
  *   onRejections?: (gids: string[]) => void,
+ *   onSyncState?: (state: any) => void,
+ *   format?: 'v2' | 'v3',
+ *   replicaId?: number,
  *   persist?: boolean,
  * }} SyncClientOptions
  *
@@ -134,7 +156,17 @@ const WS_PROTOCOL = 'rogue.jwt'
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, persist = true }) {
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format = 'v2', replicaId, persist = true }) {
+  const isV3 = format === 'v3'
+  if (isV3 && !Number.isInteger(replicaId)) throw new Error('v3 sync-client requires replicaId')
+  /** @param {Uint8Array} payload @returns {string | null} */
+  const groupIdOf = (payload) => {
+    if (!isV3) return extractGroupId(payload)
+    const p = groupPartsV3(payload)
+    return p ? `${p.replica}:${p.seq}` : null
+  }
+  /** @param {Uint8Array} payload @returns {{ replica: number, seq: number } | null} */
+  const groupPartsOf = (payload) => (isV3 ? groupPartsV3(payload) : groupParts(payload))
   /** @type {WebSocket | null} */
   let ws = null
   let retryDelay = 1000
@@ -176,6 +208,15 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   // after a row is written, so it can never claim an op that is not on disk.
   /** @type {Record<string, number>} */
   const maxSeen = {}
+
+  // v3 outer envelope state.
+  /** @type {Record<string, number>} highest cached envelope seq per replica */
+  const envSeen = {}
+  /** @type {number | null} next outer seq for our own replica (null until sync_state) */
+  let ownNextEnv = null
+  let serverEpoch = 0
+  /** @type {Map<string, string>} envelope address "rep:envSeq" -> inner group id */
+  const addrToInner = new Map()
 
   /**
    * Record that an op is now cached, so `since` need not ask for it again.
@@ -297,9 +338,9 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    * @param {Uint8Array} payload
    */
   function noteGap(payload) {
-    if (payload.byteLength < nodeIdV0.SIZE) return
-    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
-    const replica = String(nodeIdV0.decode(view, 0).replica_id)
+    const parts = groupPartsOf(payload)
+    if (!parts) return
+    const replica = String(parts.replica)
     failedThisSync = true
     const attempts = repairAttempts.get(replica) ?? 0
     if (attempts >= MAX_REPAIR_REPLAYS) {
@@ -339,7 +380,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    */
   async function verifyCounts() {
     const expected = serverCounts
-    if (!expected || !persist) return
+    if (isV3 || !expected || !persist) return
     try {
       await cacheTail
     } catch {
@@ -394,8 +435,9 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   /** Merge an op, account for its bytes in the load meter, and (optionally)
    *  append it to the doc cache.
    *  @param {Uint8Array} payload
-   *  @param {boolean} cache */
-  function mergeAndAccount(payload, cache) {
+   *  @param {boolean} cache
+   *  @param {{ envReplica?: number, envSeq?: number, wireBytes?: number }} [env] */
+  function mergeAndAccount(payload, cache, env) {
     // Merge first. A *parked* op (dependency missing) is not applied — and the
     // engine parks rather than throwing, so the outcome, not just an exception,
     // decides whether we may claim it. Either way the replica is recorded: a
@@ -413,26 +455,39 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
       noteGap(payload)
       throw err
     }
-    completedBytes += payload.byteLength
+    completedBytes += env?.wireBytes ?? payload.byteLength
     reportProgress(false)
     if (persist && cache) {
       // Note it only once the row exists, so `since` can never claim an op this
       // client cannot replay. Outcome does not matter: a parked or rejected op
       // is still ours, and asking for it again would be pure waste.
       cacheTail = cacheTail
-        .then(() => cacheOp(docId, payload))
+        .then(() =>
+          isV3
+            ? cacheOp(docId, payload, {
+                format,
+                envReplica: env && Number.isInteger(env.envReplica) ? env.envReplica : undefined,
+                envSeq: env && Number.isInteger(env.envSeq) ? env.envSeq : undefined,
+              })
+            : cacheOp(docId, payload),
+        )
         .then(() => {
-          const id = groupParts(payload)
+          const id = groupPartsOf(payload)
           if (id) noteCached(id.replica, id.seq)
+          if (isV3 && env && typeof env.envReplica === 'number' && typeof env.envSeq === 'number') {
+            const rep = String(env.envReplica)
+            if (env.envSeq > (envSeen[rep] ?? 0)) envSeen[rep] = env.envSeq
+          }
         })
         .catch((err) => console.error('[sync-client] cache write failed:', err))
     }
   }
 
   /** Merge an op and append it to the doc cache (remote/WS path).
-   *  @param {Uint8Array} payload */
-  function mergeOpTracked(payload) {
-    mergeAndAccount(payload, true)
+   *  @param {Uint8Array} payload
+   *  @param {{ envReplica?: number, envSeq?: number, wireBytes?: number }} [env] */
+  function mergeOpTracked(payload, env) {
+    mergeAndAccount(payload, true, env)
   }
 
   /** @param {SyncStatus} s */
@@ -440,10 +495,20 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     onStatus?.(s)
   }
 
-  /** Send a multi_op_v0 payload over the WS as a framed binary message.
+  /** Send an op payload over the WS as a framed binary message (v2 payload or
+   *  v3 envelope around the inner payload).
    *  @param {Uint8Array} payload */
   function sendOpFrame(payload) {
-    ws?.send(/** @type {BufferSource} */ (frameVariable(DISC_MULTI_OP, payload)))
+    if (!isV3) {
+      ws?.send(/** @type {BufferSource} */ (frameVariable(DISC_MULTI_OP, payload)))
+      return
+    }
+    if (!ws || ws.readyState !== 1 || ownNextEnv === null) return
+    const envSeq = ownNextEnv++
+    const innerId = groupIdOf(payload)
+    if (innerId) addrToInner.set(`${replicaId}:${envSeq}`, innerId)
+    const envelope = encodeEnvelope({ replica: /** @type {number} */ (replicaId), envSeq, epoch: serverEpoch, body: payload })
+    ws.send(/** @type {BufferSource} */ (frameVariable(DISC_MULTI_OP, envelope)))
   }
 
   /**
@@ -462,7 +527,8 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
       const items = await pendingFor(docId)
       for (const it of items) {
         try {
-          mergeOpTracked(it.payload)
+          if (isV3) mergeAndAccount(it.payload, false)
+          else mergeOpTracked(it.payload)
         } catch (err) {
           console.error('[sync-client] local replay apply failed:', err)
         }
@@ -488,7 +554,22 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         if (buf.byteLength < FRAME_HEADER_BYTES + len) return
         const payload = new Uint8Array(buf, FRAME_HEADER_BYTES, len)
         try {
-          mergeOpTracked(payload)
+          if (isV3) {
+            const env = decodeEnvelope(payload)
+            if (!env) {
+              console.error('[sync-client] bad v3 envelope')
+              return
+            }
+            if (env.epoch !== serverEpoch) {
+              console.error('[sync-client] stale v3 envelope epoch', { got: env.epoch, want: serverEpoch })
+              return
+            }
+            const rep = String(env.replica)
+            if (env.envSeq > (envSeen[rep] ?? 0)) envSeen[rep] = env.envSeq
+            mergeOpTracked(env.body, { envReplica: env.replica, envSeq: env.envSeq, wireBytes: payload.byteLength })
+          } else {
+            mergeOpTracked(payload)
+          }
         } catch (err) {
           // A bad/out-of-order op: skip it — the cache row was not written, so
           // it's re-fetched on the next sync.
@@ -502,6 +583,24 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         const body = new Uint8Array(buf, FRAME_HEADER_BYTES, len)
         try {
           const ack = ackV0.decode(body)
+          if (isV3) {
+            const innerIds = []
+            const marks = []
+            for (const g of ack.group_ids) {
+              const addr = `${g.replica_id}:${g.sequence}`
+              const inner = addrToInner.get(addr)
+              if (!inner) continue
+              addrToInner.delete(addr)
+              innerIds.push(inner)
+              const p = parseAddress(inner)
+              if (p) marks.push({ replica: p.replica, seq: p.seq })
+            }
+            if (innerIds.length > 0) {
+              ackMany(docId, innerIds).catch((err) => console.error('[sync-client] ack drop failed:', err))
+              markAcked(docId, marks).catch((err) => console.error('[sync-client] ack mark failed:', err))
+            }
+            return
+          }
           const ids = ack.group_ids.map((id) => `${id.replica_id}:${id.sequence}`)
           // Nothing to advance: a cached row moved `since` when it was written.
           if (ids.length > 0) {
@@ -529,6 +628,20 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         try {
           msg = JSON.parse(new TextDecoder().decode(body))
         } catch {
+          return
+        }
+        if (msg?.type === 'sync_state') {
+          if (isV3) {
+            if (msg.format !== 'v3' || msg.addressing !== 'batch') {
+              console.error('[sync-client] unsupported sync_state', msg.format, msg.addressing)
+              return
+            }
+            serverEpoch = typeof msg.epoch === 'number' ? msg.epoch : 0
+            const own = msg.replicas?.[String(replicaId)]
+            const next = own && typeof own.next === 'number' && own.next > 0 ? own.next : 1
+            ownNextEnv = next
+            onSyncState?.(msg)
+          }
           return
         }
         if (msg?.type === 'sync_start') {
@@ -671,7 +784,12 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     if (destroyed) return
 
     replaying = new Set(incomplete)
-    const url = appendSince(wsUrl, maxSeen, incomplete)
+    ownNextEnv = null
+    addrToInner.clear()
+    const baseUrl = withFormatParam(wsUrl, format)
+    const url = isV3
+      ? appendSince(baseUrl, envSeen, incomplete)
+      : appendSince(baseUrl, maxSeen, incomplete)
     ws = new WebSocket(url, [WS_PROTOCOL, token])
     ws.binaryType = 'arraybuffer'
 
@@ -719,11 +837,12 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         // after `sendOpFrame`, and the ack path advances the floor. If the
         // write were still in flight (or had failed) the floor would claim an
         // op this client cannot replay — the stale-cache hole, one layer up.
-        const id = extractGroupId(payload)
+        const id = groupIdOf(payload)
         if (persist) {
           try {
-            await cacheOp(docId, payload, { own: true })
-            const parts = groupParts(payload)
+            if (isV3) await cacheOp(docId, payload, { own: true, format })
+            else await cacheOp(docId, payload, { own: true })
+            const parts = groupPartsOf(payload)
             if (parts) noteCached(parts.replica, parts.seq)
           } catch (err) {
             console.error('[sync-client] cache write failed:', err)
@@ -746,6 +865,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    * @param {string} gid
    */
   function reject(gid) {
+    if (isV3) return
     if (!gid || !ws || ws.readyState !== 1) return
     const payload = new TextEncoder().encode(
       JSON.stringify({ type: 'reject_op', gid: String(gid), version: REJECT_VERSION }),
@@ -792,7 +912,8 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     }
     // What we already have, per replica, before `connect` asks for the rest.
     try {
-      Object.assign(maxSeen, await maxSeqPerReplica(docId))
+      if (isV3) Object.assign(envSeen, await maxEnvSeqPerReplica(docId))
+      else Object.assign(maxSeen, await maxSeqPerReplica(docId))
     } catch (err) {
       console.error('[sync-client] floor load failed:', err)
     }
@@ -852,7 +973,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
       const queued = new Set(pending.map((p) => p.id))
       for (const row of rows) {
         if (!row.own) continue
-        const id = groupParts(row.payload)
+        const id = groupPartsOf(row.payload)
         if (!id) continue
         // Only ops the server has not confirmed: an acked one is already there,
         // and re-sending every own op on every load would be a flood.

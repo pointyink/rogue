@@ -26,8 +26,10 @@ vi.mock('./doc-cache.js', () => ({
   cachedOps: vi.fn(() => Promise.resolve([])),
   cachedRows: vi.fn(() => Promise.resolve([])),
   maxSeqPerReplica: vi.fn(() => Promise.resolve({})),
-  countPerReplica: vi.fn(() => Promise.resolve({})),
+  maxEnvSeqPerReplica: vi.fn(() => Promise.resolve({})),
+  markAcked: vi.fn(() => Promise.resolve()),
   REJECT_VERSION: '0.4.3',
+  countPerReplica: vi.fn(() => Promise.resolve({})),
   clearDoc: vi.fn(() => Promise.resolve()),
 }))
 
