@@ -1,4 +1,4 @@
-.PHONY: test test-zig test-rogue test-v3-js test-v3-js-full test-v3-fuzz-full test-serde test-filesync bench-v3 build-serde verify typecheck fmt-check types-check wasm-check wasm-v3 build-dist
+.PHONY: test test-zig test-rogue test-v3-js test-v3-js-full test-v3-fuzz-full test-serde test-filesync bench-v3 bench-big build-serde verify typecheck fmt-check types-check wasm-check wasm-v3 build-dist
 
 test: test-zig test-rogue test-v3-js test-serde test-filesync
 
@@ -35,6 +35,11 @@ test-v3-fuzz-full: test-v3-js-full
 # ReleaseFast v3 engine benchmarks (1M/4M inserts, mixed edits, merge, snapshot/undo).
 bench-v3:
 	cd rogue && zig build v3-bench -Doptimize=ReleaseFast
+
+# Standalone big-doc load check (author + fresh replay of N one-char ops, v2/v3).
+# Not CI: OPS defaults to 1,000,000 (override with OPS=100000 for a quick run).
+bench-big:
+	cd rogue && node scripts/bench-big.mjs $(if $(OPS),--ops $(OPS),)
 
 test-serde:
 	go test ./serde/...
