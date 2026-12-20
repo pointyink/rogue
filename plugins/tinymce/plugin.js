@@ -11,6 +11,7 @@ import { serializeNode, omitNode, unwrapNode } from './scrub.js'
  * `onCommit` both fire.
  *
  * @typedef {object} AttachOptions
+ * @property {'v2' | 'v3'} [format] Wire/engine format for this doc (default `v2`).
  * @property {(payload: Uint8Array) => void} [onCommit]
  * @property {(bytes: number, limit: number) => void} [onOpTooLarge] Passed through
  *   to the engine — fires when an edit is rejected for exceeding maxOpBytes.

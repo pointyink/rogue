@@ -7,6 +7,7 @@
  * `onCommit` both fire.
  *
  * @typedef {object} AttachOptions
+ * @property {'v2' | 'v3'} [format] Wire/engine format for this doc (default `v2`).
  * @property {(payload: Uint8Array) => void} [onCommit]
  * @property {(bytes: number, limit: number) => void} [onOpTooLarge] Passed through
  *   to the engine — fires when an edit is rejected for exceeding maxOpBytes.
@@ -88,6 +89,10 @@ export function attachRogue(editor: any, options?: AttachOptions): Promise<{
  * `onCommit` both fire.
  */
 export type AttachOptions = {
+    /**
+     * Wire/engine format for this doc (default `v2`).
+     */
+    format?: "v2" | "v3" | undefined;
     onCommit?: ((payload: Uint8Array) => void) | undefined;
     /**
      * Passed through
