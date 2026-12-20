@@ -20,8 +20,12 @@ import { mulberry32, flush, applyEdit, normalize, assertConsistent } from './fuz
 // Full edit generator (structural: split/merge/wrap/nest/blocks/tables).
 const FULL_EDIT_KINDS = 12
 
-const STEPS = 300
-const SEEDS = [1, 2, 7, 42, 86, 1337]
+// ROGUE_FUZZ_FULL=1 expands the sweeps for local/nightly battle-testing.
+const FULL = typeof process !== 'undefined' && process.env?.ROGUE_FUZZ_FULL === '1'
+const STEPS = FULL ? 900 : 300
+const SEEDS = FULL
+  ? Array.from({ length: 20 }, (_, i) => (i === 0 ? 1 : i * 997 + 13))
+  : [1, 2, 7, 42, 86, 1337]
 
 /** @param {number} seed */
 async function runUndoFuzz(seed) {

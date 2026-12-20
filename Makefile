@@ -1,6 +1,6 @@
-.PHONY: test test-zig test-rogue test-serde test-filesync build-serde verify typecheck fmt-check types-check wasm-check wasm-v3 build-dist
+.PHONY: test test-zig test-rogue test-v3-js test-v3-js-full test-v3-fuzz-full test-serde test-filesync bench-v3 build-serde verify typecheck fmt-check types-check wasm-check wasm-v3 build-dist
 
-test: test-zig test-rogue test-serde test-filesync
+test: test-zig test-rogue test-v3-js test-serde test-filesync
 
 # The full gate agents should run before handing off.
 verify: test typecheck fmt-check types-check wasm-check build-dist
@@ -18,6 +18,23 @@ build-serde:
 
 test-rogue: build-serde
 	cd rogue && npx vitest run
+
+# The shell-layer fuzz suites are engine-selectable; run them explicitly against
+# v3 so CI covers the v3 adapter's DOM/DMP/gossip/undo paths too.
+V3_FUZZ_FILES := src/multiplayer_convergence.test.js src/sync.fuzz.test.js src/sync.undo.fuzz.test.js
+test-v3-js: build-serde
+	cd rogue && ROGUE_ENGINE=v3 npx vitest run $(V3_FUZZ_FILES)
+
+# Deep local/nightly sweeps (expanded seeds/steps via *_FULL flags). Not in CI.
+test-v3-js-full: build-serde
+	cd rogue && ROGUE_ENGINE=v3 ROGUE_FUZZ_FULL=1 npx vitest run $(V3_FUZZ_FILES)
+
+test-v3-fuzz-full: test-v3-js-full
+	cd rogue && V3_FUZZ_FULL=1 zig build test
+
+# ReleaseFast v3 engine benchmarks (1M/4M inserts, mixed edits, merge, snapshot/undo).
+bench-v3:
+	cd rogue && zig build v3-bench -Doptimize=ReleaseFast
 
 test-serde:
 	go test ./serde/...
