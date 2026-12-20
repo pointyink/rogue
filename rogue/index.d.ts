@@ -23,3 +23,6 @@ export { CrdtErrorKind, CrdtErrorNames, parseCrdtError } from './types/crdt_erro
 export type { CrdtError } from './types/crdt_error.js'
 
 export { resolveReplicaId, syncBaseUrlFromWsUrl, persistedReplicaId } from './types/replica.js'
+
+export { listSnapshots, fetchSnapshot, uploadSnapshot, deleteSnapshot } from './types/v3/snapshots.js'
+export type { SnapshotOpts, SnapshotMeta } from './types/v3/snapshots.js'

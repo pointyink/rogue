@@ -6,6 +6,7 @@ import {
   cachedOps,
   cachedRows,
   maxSeqPerReplica,
+  maxEnvSeqPerReplica,
   countPerReplica,
   rejectedGids,
   addRejectedGid,
@@ -207,5 +208,48 @@ describe('rejected ops', () => {
     await addRejectedGid(doc, '1:1')
     await clearDoc(doc)
     expect(await rejectedGids(doc)).toEqual([])
+  })
+})
+
+
+/**
+ * Minimal v3 frame header for cache id/rank extraction.
+ * @param {number} replica @param {number} seq @param {number} rank
+ */
+function v3Payload(replica, seq, rank) {
+  const b = new Uint8Array(64)
+  b[0] = 0x52; b[1] = 0x33; b[2] = 1
+  const v = new DataView(b.buffer)
+  v.setUint16(8, replica, true)
+  v.setUint32(10, seq, true)
+  v.setUint32(14, rank, true)
+  return b
+}
+
+describe('doc-cache v3', () => {
+  it('stores v3 inner frames keyed by first-frame id with rank and env provenance', async () => {
+    const doc = 'doc-v3-order'
+    // Insert in non-canonical order: canonical is by rank, then replica, seq.
+    await cacheOp(doc, v3Payload(2, 1, 5), { format: 'v3', envReplica: 2, envSeq: 2 })
+    await cacheOp(doc, v3Payload(1, 1, 2), { format: 'v3', envReplica: 1, envSeq: 1 })
+    await cacheOp(doc, v3Payload(3, 1, 5), { format: 'v3', envReplica: 3, envSeq: 1 })
+
+    const rows = await cachedRows(doc)
+    expect(rows.map((r) => [r.rank, r.format])).toEqual([
+      [2, 'v3'],
+      [5, 'v3'],
+      [5, 'v3'],
+    ])
+    expect(Array.from(rows[1].payload)).toEqual(Array.from(v3Payload(2, 1, 5))) // replica 2 before 3 at rank 5
+    expect(Array.from(rows[2].payload)).toEqual(Array.from(v3Payload(3, 1, 5)))
+    expect(await maxEnvSeqPerReplica(doc)).toEqual({ 1: 1, 3: 1 }) // replica 2 missing env 1 -> floor 0
+  })
+
+  it('maxEnvSeqPerReplica returns the highest contiguous floor, not raw max', async () => {
+    const doc = 'doc-v3-floor'
+    await cacheOp(doc, v3Payload(5, 1, 1), { format: 'v3', envReplica: 5, envSeq: 1 })
+    await cacheOp(doc, v3Payload(5, 2, 2), { format: 'v3', envReplica: 5, envSeq: 2 })
+    await cacheOp(doc, v3Payload(5, 3, 3), { format: 'v3', envReplica: 5, envSeq: 4 }) // hole at 3
+    expect(await maxEnvSeqPerReplica(doc)).toEqual({ 5: 2 })
   })
 })

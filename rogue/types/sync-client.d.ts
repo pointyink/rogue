@@ -2,7 +2,7 @@
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, persist }: SyncClientOptions): SyncClient;
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format, replicaId, persist }: SyncClientOptions): SyncClient;
 export type ApplyOutcome = "applied" | "parked" | "rejected" | "deferred";
 /**
  * `persist` defaults to true: every merged op is appended to the IndexedDB doc
@@ -48,6 +48,9 @@ export type SyncClientOptions = {
         used: number;
     }) => void;
     onRejections?: (gids: string[]) => void;
+    onSyncState?: (state: any) => void;
+    format?: "v2" | "v3";
+    replicaId?: number;
     persist?: boolean;
 };
 export type SyncClient = {

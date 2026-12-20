@@ -142,10 +142,28 @@ function openRejectedDB() {
 }
 
 /**
+ * Read the first v3 frame's event id (R3 header offsets: replica u16 at 8, seq u32 at 10).
  * @param {Uint8Array} payload
- * @returns {{ replica: number, seq: number } | null}
+ * @returns {{ replica: number, seq: number, rank: number } | null}
  */
-function idOf(payload) {
+function idOfV3(payload) {
+  if (payload.byteLength < 64) return null
+  if (payload[0] !== 0x52 || payload[1] !== 0x33 || payload[2] !== 1) return null
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
+  const replica = view.getUint16(8, true)
+  const seq = view.getUint32(10, true)
+  const rank = view.getUint32(14, true)
+  if (replica === 0 || seq === 0 || rank === 0) return null
+  return { replica, seq, rank }
+}
+
+/**
+ * @param {Uint8Array} payload
+ * @param {'v2' | 'v3'} [format]
+ * @returns {{ replica: number, seq: number, rank?: number } | null}
+ */
+function idOf(payload, format = 'v2') {
+  if (format === 'v3') return idOfV3(payload)
   if (payload.byteLength < nodeIdV0.SIZE) return null
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
   const id = nodeIdV0.decode(view, 0)
@@ -160,17 +178,19 @@ function idOf(payload) {
  * `own` marks an op this client authored, so bootstrap can tell which cached
  * ops it may have to re-send (see `cachedRows`).
  * @param {string} docId
- * @param {Uint8Array} payload multi_op_v0 binary as emitted by the CRDT
- * @param {{ own?: boolean }} [opts]
+ * @param {Uint8Array} payload multi_op_v0 (v2) or first-frame v3 payload
+ * @param {{ own?: boolean, format?: 'v2' | 'v3', envReplica?: number, envSeq?: number }} [opts]
  * @returns {Promise<void>}
  */
 export async function cacheOp(docId, payload, opts = {}) {
-  const id = idOf(payload)
+  const format = opts.format ?? 'v2'
+  const id = idOf(payload, format)
   if (!id) return
   const db = await openDB()
   await new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, 'readwrite')
-    tx.objectStore(STORE).put({
+    /** @type {Record<string, unknown>} */
+    const row = {
       docId,
       seq: id.seq,
       replica: id.replica,
@@ -179,7 +199,14 @@ export async function cacheOp(docId, payload, opts = {}) {
       // A remote op came from the server, so the server has it. An own op is
       // unconfirmed until its ack (or until the server sends it back to us).
       acked: opts.own !== true,
-    })
+    }
+    if (format === 'v3') {
+      row.format = 'v3'
+      if (id.rank !== undefined) row.rank = id.rank
+      if (Number.isInteger(opts.envReplica)) row.envReplica = opts.envReplica
+      if (Number.isInteger(opts.envSeq)) row.envSeq = opts.envSeq
+    }
+    tx.objectStore(STORE).put(row)
     tx.oncomplete = () => resolve(undefined)
     tx.onerror = () => reject(tx.error)
   })
@@ -205,6 +232,44 @@ export async function maxSeqPerReplica(docId) {
         const seq = Number(key[1])
         const replica = String(key[2])
         if (!(replica in out) || seq > out[replica]) out[replica] = seq
+      }
+      resolve(out)
+    }
+    req.onerror = () => reject(req.error)
+  })
+}
+
+/**
+ * Highest cached v3 envelope seq per envelope replica. Used as the dense-floor
+ * `since` for v3 sync; rows without envelope provenance (offline-own rows) are
+ * ignored (they are replayed from the pending queue instead).
+ * @param {string} docId
+ * @returns {Promise<Record<string, number>>}
+ */
+export async function maxEnvSeqPerReplica(docId) {
+  const db = await openDB()
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readonly')
+    const range = IDBKeyRange.bound([docId], [docId, []])
+    const req = tx.objectStore(STORE).getAll(range)
+    req.onsuccess = () => {
+      /** @type {Map<string, Set<number>>} */
+      const seen = new Map()
+      for (const row of /** @type {any[]} */ (req.result) || []) {
+        if (!Number.isInteger(row?.envReplica) || !Number.isInteger(row?.envSeq) || row.envSeq <= 0) continue
+        const replica = String(row.envReplica)
+        let set = seen.get(replica)
+        if (!set) { set = new Set(); seen.set(replica, set) }
+        set.add(row.envSeq)
+      }
+      // Dense floor: highest contiguous seq from 1. A missing envelope below a
+      // higher one must not be skipped — v3 has no sync_counts backstop.
+      /** @type {Record<string, number>} */
+      const out = {}
+      for (const [replica, set] of seen) {
+        let n = 0
+        while (set.has(n + 1)) n++
+        if (n > 0) out[replica] = n
       }
       resolve(out)
     }
@@ -239,10 +304,10 @@ export async function countPerReplica(docId) {
 }
 
 /**
- * Every cached op for a doc, with its provenance, in canonical (seq, replica)
- * order — the order to replay into a fresh CRDT.
+ * Every cached op for a doc, with its provenance, in canonical order (v2:
+ * `(seq, replica)`; v3: `(rank, replica, seq)`).
  * @param {string} docId
- * @returns {Promise<Array<{ payload: Uint8Array, own: boolean, acked: boolean }>>}
+ * @returns {Promise<Array<{ payload: Uint8Array, own: boolean, acked: boolean, format?: 'v2' | 'v3', rank?: number, envReplica?: number, envSeq?: number }>>}
  */
 export async function cachedRows(docId) {
   const db = await openDB()
@@ -252,6 +317,16 @@ export async function cachedRows(docId) {
     const req = tx.objectStore(STORE).getAll(range)
     req.onsuccess = () => {
       const items = /** @type {any[]} */ (req.result) || []
+      const isV3 = items.some((it) => it.format === 'v3')
+      if (isV3) {
+        // v3 canonical order is (rank, replica, seq); the keyPath order is
+        // (seq, replica), so sort explicitly before replay into the engine.
+        items.sort((a, b) => {
+          const ar = Number.isInteger(a.rank) ? a.rank : 0
+          const br = Number.isInteger(b.rank) ? b.rank : 0
+          return ar - br || a.replica - b.replica || a.seq - b.seq
+        })
+      }
       resolve(
         items.map((it) => ({
           payload: it.payload,
@@ -261,6 +336,10 @@ export async function cachedRows(docId) {
           // orphan this flag exists to find, so default it to unacked — a
           // duplicate send is idempotent, a stranded op is lost content.
           acked: it.acked === undefined ? it.own !== true : it.acked === true,
+          format: it.format === 'v3' ? 'v3' : 'v2',
+          rank: Number.isInteger(it.rank) ? it.rank : undefined,
+          envReplica: Number.isInteger(it.envReplica) ? it.envReplica : undefined,
+          envSeq: Number.isInteger(it.envSeq) ? it.envSeq : undefined,
         })),
       )
     }

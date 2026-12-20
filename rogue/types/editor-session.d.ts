@@ -22,6 +22,9 @@
  *   getToken?: () => Promise<string>,
  *   isNewDoc?: boolean,
  *   readOnly?: boolean,
+ *   format?: 'v2' | 'v3',
+ *   createEngine?: (options: { replica: number, capacity?: number, onError?: (err: { type: number, name: string }) => void }) => Promise<any> | any,
+ *   onSyncState?: (state: any) => void,
  *   onStatus?: (status: import('./sync-client.js').SyncStatus) => void,
  *   onProgress?: (progress: number) => void,
  *   onReady?: () => void,
@@ -53,7 +56,7 @@
  * @param {EditorSessionOptions} options
  * @returns {Promise<{ node: import('./sync.js').RogueNode, comments: import('./comments.js').Comments | null, suggestions: import('./suggestions.js').Suggestions | null, presence: { subscribe: (fn: (peers: import('./presence.js').Peer[]) => void) => () => void, destroy: () => void } | null, deleteDoc: () => void, pendingCount: () => Promise<number> }>}
  */
-export function createEditorSession({ element, doc, win, serializeNode, omitNode, unwrapNode, opaqueNode, setMode, getCollapsedSelection, getSelectionRange, onClick, paste, wsUrl, docId, getToken, isNewDoc, readOnly, onStatus, onProgress, onReady, onCommit, onOpTooLarge, onDocTooLarge, onBadEdit, onSyncStart, sizeWarn, onSizeWarning, onError, onDocDeleted, onLimit, presence: presenceOpt, comments: commentsOpt, suggestions: suggestionsOpt, }: EditorSessionOptions): Promise<{
+export function createEditorSession({ element, doc, win, serializeNode, omitNode, unwrapNode, opaqueNode, setMode, getCollapsedSelection, getSelectionRange, onClick, paste, wsUrl, docId, getToken, isNewDoc, readOnly, onStatus, onProgress, onReady, onCommit, onOpTooLarge, onDocTooLarge, onBadEdit, onSyncStart, sizeWarn, onSizeWarning, onError, onDocDeleted, onLimit, onSyncState, format, createEngine, presence: presenceOpt, comments: commentsOpt, suggestions: suggestionsOpt, }: EditorSessionOptions): Promise<{
     node: import("./sync.js").RogueNode;
     comments: import("./comments.js").Comments | null;
     suggestions: import("./suggestions.js").Suggestions | null;
@@ -90,6 +93,16 @@ export type EditorSessionOptions = EditorSurface & {
     getToken?: () => Promise<string>;
     isNewDoc?: boolean;
     readOnly?: boolean;
+    format?: "v2" | "v3";
+    createEngine?: (options: {
+        replica: number;
+        capacity?: number;
+        onError?: (err: {
+            type: number;
+            name: string;
+        }) => void;
+    }) => Promise<any> | any;
+    onSyncState?: (state: any) => void;
     onStatus?: (status: import("./sync-client.js").SyncStatus) => void;
     onProgress?: (progress: number) => void;
     onReady?: () => void;

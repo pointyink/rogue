@@ -52,6 +52,34 @@ function load() {
       usedBytes() {
         return e.v3_used_bytes();
       },
+      snapshot() {
+        const n = e.v3_snapshot();
+        if (n < 0) throw new Error(`v3_snapshot -> ${n}`);
+        return u8().slice(e.v3_out_ptr(), e.v3_out_ptr() + n);
+      },
+      restore(bytes) {
+        u8().set(bytes, e.v3_in_ptr());
+        const rc = e.v3_restore(bytes.length);
+        if (rc !== 0) throw new Error(`v3_restore -> ${rc}`);
+      },
+      loadHistory(frames) {
+        u8().set(frames, e.v3_in_ptr());
+        const rc = e.v3_load_history(frames.length);
+        if (rc < 0) throw new Error(`v3_load_history -> ${rc}`);
+        return rc;
+      },
+      addrOf() {
+        const n = e.v3_addr_of();
+        if (n < 0) throw new Error(`v3_addr_of -> ${n}`);
+        return new TextDecoder().decode(u8().subarray(e.v3_out_ptr(), e.v3_out_ptr() + n));
+      },
+      renderAt(addr) {
+        const bytes = new TextEncoder().encode(addr);
+        u8().set(bytes, e.v3_in_ptr());
+        const n = e.v3_render_at(bytes.length);
+        if (n < 0) throw new Error(`v3_render_at -> ${n}`);
+        return new TextDecoder("utf-16le").decode(u8().subarray(e.v3_out_ptr(), e.v3_out_ptr() + n));
+      },
     };
     return api;
   });
@@ -79,6 +107,8 @@ expect(b.apply(f1), 1, "b applies f1");
 expect(b.apply(f2), 1, "b applies f2");
 expect(b.render(), "hello world", "replica 2 render");
 
+// Capture the pre-comma historical address.
+const earlyAddr = a.addrOf();
 // A local edit on replica 2 syncs to 1 through the same frames.
 const f3 = b.insert(5, ",");
 expect(b.render(), "hello, world", "replica 2 after local edit");
@@ -106,6 +136,23 @@ const c = await load();
 c.init(7, 64);
 for (const f of [f1, f2, f3]) c.apply(f);
 expect(c.render(), "hello, world", "replica 7 from replay");
+
+// Snapshot/restore + history loading crosses the snapshot boundary.
+const snap = a.snapshot();
+const d = await load();
+d.init(8, 64);
+d.restore(snap);
+expect(d.render(), a.render(), "restored snapshot render");
+const noHist = d.e.v3_unapply(1);
+if (noHist !== -15) throw new Error(`expected need-history -15, got ${noHist}`);
+const log = new Uint8Array(f1.length + f2.length + f3.length);
+log.set(f1, 0);
+log.set(f2, f1.length);
+log.set(f3, f1.length + f2.length);
+expect(d.loadHistory(log), 3, "loaded snapshot origin events");
+d.e.v3_unapply(1); // remove the comma insert
+expect(d.render(), "hello world", "cross-boundary unapply");
+expect(a.renderAt(earlyAddr), "hello world", "historical render at early address");
 
 console.log(
   `wasm-v3 smoke ok: ${a.usedBytes()} B in replica 1, ${c.usedBytes()} B in replica 7, module ${(bytes.length / 1024).toFixed(1)} KiB`,

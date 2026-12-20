@@ -133,6 +133,67 @@ pub const VisUndo = struct {
     prev_head: u32,
     appended: bool,
 };
+
+/// One snapshot-origin event loaded on demand (from the server/op log) so a
+/// unified `unapply` can cross the snapshot boundary. We store only what
+/// unapplying the event needs; the op payload itself stays in the log.
+pub const HistoryKind = enum(u8) { insert = 0, hide = 1, show = 2 };
+
+pub const BaseEvent = struct {
+    id: EventId,
+    rank: u32,
+    kind: HistoryKind,
+    visible: u8 = 0,
+    // insert: text run length in seqs; vis: indices into base_targets.
+    text_len: u32 = 0,
+    target_start: u32 = 0,
+    target_count: u32 = 0,
+    // Frontier heads this event displaced, indices into base_removed.
+    removed_start: u32 = 0,
+    removed_len: u8 = 0,
+};
+
+/// Small sorted frontier used while reconstructing base event history from
+/// loaded ops (same key order as Doc.frontier).
+const FrontierSim = struct {
+    items: [MAX_DEPS]Frontier = undefined,
+    len: u8 = 0,
+
+    fn find(self: *const FrontierSim, key: u64) ?usize {
+        var i: usize = 0;
+        while (i < self.len) : (i += 1) {
+            if (eventKey(self.items[i].replica, self.items[i].seq) == key) return i;
+        }
+        return null;
+    }
+    fn contains(self: *const FrontierSim, key: u64) bool {
+        return self.find(key) != null;
+    }
+    fn remove(self: *FrontierSim, key: u64) bool {
+        const i = self.find(key) orelse return false;
+        var j = i;
+        while (j + 1 < self.len) : (j += 1) self.items[j] = self.items[j + 1];
+        self.len -= 1;
+        return true;
+    }
+    fn put(self: *FrontierSim, f: Frontier) !void {
+        const key = eventKey(f.replica, f.seq);
+        var i: usize = 0;
+        while (i < self.len) : (i += 1) {
+            const k = eventKey(self.items[i].replica, self.items[i].seq);
+            if (k == key) {
+                self.items[i] = f;
+                return;
+            }
+            if (k > key) break;
+        }
+        if (self.len >= MAX_DEPS) return error.TooManyDeps;
+        var j: usize = self.len;
+        while (j > i) : (j -= 1) self.items[j] = self.items[j - 1];
+        self.items[i] = f;
+        self.len += 1;
+    }
+};
 pub const InsertRec = struct {
     id: EventId,
     text_len: u32,
@@ -194,89 +255,62 @@ fn validateUnitShape(ops: []const Op) !void {
     }
 }
 
-/// A contiguous range of consumed seqs to exclude from a snapshot. An insert
-/// run of k chars registers one range of length k (covering the chars' seqs);
-/// a hide/show registers length 1 (its event seq). Ranges are per replica and
-/// must not overlap after normalization (SkipSet does that).
-pub const SkipRange = struct { replica: u16, seq_start: u32, seq_len: u32 };
+/// One entry of a historical content address: a per-replica dense seq floor.
+/// An event `(replica, seq)` is included at the address when
+/// `seq <= max_seq(replica)`.
+pub const AddressEntry = struct { replica: u16, seq: u32 };
 
-/// Normalized event ranges excluded when deriving an earlier snapshot by
-/// walking history backward. Built from the ops to drop: one range per op
-/// (insert len = text length, visibility len = 1). Membership is by replica +
-/// consumed seq, which is exactly how nodes and history entries identify the
-/// event that contributed them.
-pub const SkipSet = struct {
+/// A causal version vector used for read-only historical views (`addrOf` /
+/// `renderAt`). It is not a restore token: it only answers "which events were
+/// known when this address was taken", and the engine never applies old ops
+/// through it. Entries stay sorted by replica for deterministic output.
+pub const Address = struct {
     allocator: std.mem.Allocator,
-    ranges: []SkipRange = &.{},
+    entries: std.ArrayListUnmanaged(AddressEntry) = .empty,
 
-    fn rangeLess(_: void, a: SkipRange, b: SkipRange) bool {
-        if (a.replica != b.replica) return a.replica < b.replica;
-        return a.seq_start < b.seq_start;
+    pub fn init(allocator: std.mem.Allocator) Address {
+        return .{ .allocator = allocator };
     }
 
-    pub fn init(allocator: std.mem.Allocator, input: []const SkipRange) !SkipSet {
-        if (input.len == 0) return .{ .allocator = allocator, .ranges = &.{} };
-        const copy = try allocator.alloc(SkipRange, input.len);
-        errdefer allocator.free(copy);
-        var n: usize = 0;
-        for (input) |r| {
-            if (r.seq_len == 0) continue;
-            copy[n] = r;
-            n += 1;
+    pub fn deinit(self: *Address) void {
+        self.entries.deinit(self.allocator);
+        self.entries = .empty;
+    }
+
+    pub fn maxSeq(self: *const Address, replica: u16) u32 {
+        for (self.entries.items) |e| {
+            if (e.replica == replica) return e.seq;
         }
-        if (n == 0) {
-            allocator.free(copy);
-            return .{ .allocator = allocator, .ranges = &.{} };
-        }
-        std.sort.pdq(SkipRange, copy[0..n], {}, rangeLess);
-        // Merge overlapping or adjacent ranges so membership can binary search.
-        var m: usize = 0;
-        for (copy[0..n]) |r| {
-            if (m > 0) {
-                const prev = &copy[m - 1];
-                if (prev.replica == r.replica) {
-                    const prev_end: u64 = @as(u64, prev.seq_start) + prev.seq_len;
-                    if (@as(u64, r.seq_start) <= prev_end) {
-                        const r_end: u64 = @as(u64, r.seq_start) + r.seq_len;
-                        const end = @max(prev_end, r_end);
-                        const span = end - prev.seq_start;
-                        prev.seq_len = @intCast(@min(span, @as(u64, std.math.maxInt(u32))));
-                        continue;
-                    }
-                }
+        return 0;
+    }
+
+    pub fn includes(self: *const Address, replica: u16, seq: u32) bool {
+        return seq <= self.maxSeq(replica);
+    }
+
+    pub fn includesId(self: *const Address, id: EventId) bool {
+        return self.includes(id.replica, id.seq);
+    }
+
+    pub fn advance(self: *Address, replica: u16, seq: u32) !void {
+        var i: usize = 0;
+        while (i < self.entries.items.len) : (i += 1) {
+            const e = &self.entries.items[i];
+            if (e.replica == replica) {
+                if (seq > e.seq) e.seq = seq;
+                return;
             }
-            copy[m] = r;
-            m += 1;
+            if (e.replica > replica) break;
         }
-        // Shrink to the merged length; keep the allocation for deinit.
-        const out = try allocator.alloc(SkipRange, m);
-        @memcpy(out, copy[0..m]);
-        allocator.free(copy);
-        return .{ .allocator = allocator, .ranges = out };
+        try self.entries.insert(self.allocator, i, .{ .replica = replica, .seq = seq });
     }
 
-    pub fn deinit(self: *SkipSet) void {
-        if (self.ranges.len > 0) self.allocator.free(self.ranges);
-        self.ranges = &.{};
-    }
-
-    pub fn contains(self: *const SkipSet, replica: u16, seq: u32) bool {
-        if (self.ranges.len == 0) return false;
-        var lo: usize = 0;
-        var hi: usize = self.ranges.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const r = self.ranges[mid];
-            if (r.replica < replica or (r.replica == replica and r.seq_start <= seq)) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+    pub fn eql(a: *const Address, b: *const Address) bool {
+        if (a.entries.items.len != b.entries.items.len) return false;
+        for (a.entries.items, b.entries.items) |ea, eb| {
+            if (ea.replica != eb.replica or ea.seq != eb.seq) return false;
         }
-        if (lo == 0) return false;
-        const r = self.ranges[lo - 1];
-        if (r.replica != replica) return false;
-        return @as(u64, seq) < @as(u64, r.seq_start) + r.seq_len;
+        return true;
     }
 };
 
@@ -339,121 +373,6 @@ pub const Snapshot = struct {
         }
         return self.hist_off[self.rank.len] == n;
     }
-
-    /// Derive the snapshot at an earlier version by excluding the events in
-    /// `skip` and compacting into fresh memory. The result is a valid fold at
-    /// `version` (which the caller computes from the retained op graph): nodes
-    /// whose insert seq is skipped disappear, skipped history events are
-    /// dropped, and each surviving slot's visible bit is recomputed from its
-    /// remaining history (born visible when all its vis events are excluded).
-    /// `author`/`next_seq` are preserved from the source so restoring as the
-    /// source author cannot reissue skipped ids; use a fresh replica, or
-    /// `fromSnapshotForReplay`, for the derived state.
-    pub fn rewindAlloc(
-        self: *const Snapshot,
-        allocator: std.mem.Allocator,
-        skip: *const SkipSet,
-        version: []const Frontier,
-    ) !Snapshot {
-        if (!self.historyShapeOk()) return error.InvalidSnapshot;
-        for (version) |v| {
-            if (skip.contains(v.replica, v.seq)) return error.InvalidVersion;
-        }
-
-        const n = self.rank.len;
-        var nk: usize = 0;
-        var nh: usize = 0;
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            if (skip.contains(self.replica[i], self.seq[i])) continue;
-            nk += 1;
-            if (self.hist_off.len != 0) {
-                var j: usize = self.hist_off[i];
-                while (j < self.hist_off[i + 1]) : (j += 1) {
-                    if (!skip.contains(self.hist_replica[j], self.hist_seq[j])) nh += 1;
-                }
-            }
-        }
-
-        const replica = try allocator.alloc(u16, nk);
-        errdefer allocator.free(replica);
-        const seq = try allocator.alloc(u32, nk);
-        errdefer allocator.free(seq);
-        const ch = try allocator.alloc(u16, nk);
-        errdefer allocator.free(ch);
-        const rank = try allocator.alloc(u32, nk);
-        errdefer allocator.free(rank);
-        const vis = try allocator.alloc(u8, nk);
-        errdefer allocator.free(vis);
-        const hist_off = try allocator.alloc(u32, nk + 1);
-        errdefer allocator.free(hist_off);
-        var hist_replica: []u16 = &.{};
-        var hist_seq: []u32 = &.{};
-        var hist_rank: []u32 = &.{};
-        var hist_vis: []u8 = &.{};
-        if (nh > 0) {
-            hist_replica = try allocator.alloc(u16, nh);
-            errdefer allocator.free(hist_replica);
-            hist_seq = try allocator.alloc(u32, nh);
-            errdefer allocator.free(hist_seq);
-            hist_rank = try allocator.alloc(u32, nh);
-            errdefer allocator.free(hist_rank);
-            hist_vis = try allocator.alloc(u8, nh);
-            errdefer allocator.free(hist_vis);
-        }
-        const version_out = try allocator.alloc(Frontier, version.len);
-        errdefer allocator.free(version_out);
-        @memcpy(version_out, version);
-
-        var oi: usize = 0;
-        var hp: usize = 0;
-        i = 0;
-        while (i < n) : (i += 1) {
-            if (skip.contains(self.replica[i], self.seq[i])) continue;
-            replica[oi] = self.replica[i];
-            seq[oi] = self.seq[i];
-            ch[oi] = self.ch[i];
-            rank[oi] = self.rank[i];
-            hist_off[oi] = @intCast(hp);
-            var kept_vis: ?u8 = null;
-            const had_slice = self.hist_off.len != 0 and self.hist_off[i + 1] > self.hist_off[i];
-            if (self.hist_off.len != 0) {
-                var j: usize = self.hist_off[i];
-                while (j < self.hist_off[i + 1]) : (j += 1) {
-                    if (skip.contains(self.hist_replica[j], self.hist_seq[j])) continue;
-                    hist_replica[hp] = self.hist_replica[j];
-                    hist_seq[hp] = self.hist_seq[j];
-                    hist_rank[hp] = self.hist_rank[j];
-                    hist_vis[hp] = self.hist_vis[j];
-                    kept_vis = self.hist_vis[j];
-                    hp += 1;
-                }
-            }
-            vis[oi] = if (self.hist_off.len != 0 and had_slice)
-                (kept_vis orelse 1)
-            else
-                self.vis[i];
-            oi += 1;
-        }
-        hist_off[nk] = @intCast(hp);
-
-        return .{
-            .allocator = allocator,
-            .author = self.author,
-            .next_seq = self.next_seq,
-            .version = version_out,
-            .replica = replica,
-            .seq = seq,
-            .ch = ch,
-            .rank = rank,
-            .vis = vis,
-            .hist_off = hist_off,
-            .hist_replica = hist_replica,
-            .hist_seq = hist_seq,
-            .hist_rank = hist_rank,
-            .hist_vis = hist_vis,
-        };
-    }
 };
 
 /// v3 document: a flat sequence of (id, char, rank, vis) nodes in parallel
@@ -470,6 +389,10 @@ pub const Doc = struct {
     rank_of: []u32,
     ch: []u16,
     vis: []u8,
+    /// 1 while a slot is live in the treap, 0 for a hole left by an unapply
+    /// that could not move the allocation watermark back. Snapshots walk the
+    /// treap and therefore drop holes.
+    slot_live: []u8,
     /// Per-slot head of the visibility history chain (1-based into
     /// `hist_entries`; 0 = no visibility event has targeted the slot, so it is
     /// in its born-visible state). The slot's visible bit stays in `vis`,
@@ -500,8 +423,12 @@ pub const Doc = struct {
     max_rank: u32 = 0,
     /// Canonical-order guard: key (rank, replica, seq) of the last applied
     /// event. `apply` requires every new event to be strictly after it. A
-    /// restored snapshot seeds this from the last event in its fold; when the
-    /// applied log empties, unapply falls back to `base_key_*`.
+    /// restored snapshot seeds this from the maximum provenance key in its
+    /// fold (for a multi-char insert run that is the run's last consumed seq),
+    /// while unapply restores an event's start id seq; the distinction is
+    /// harmless because seq only breaks ties at equal rank and replica, where a
+    /// valid boundary always advances rank. When the applied log empties,
+    /// unapply falls back to `base_key_*`.
     last_key_rank: u32 = 0,
     last_key_replica: u16 = 0,
     last_key_seq: u32 = 0,
@@ -522,6 +449,16 @@ pub const Doc = struct {
     /// Stack of frontier heads removed by the applied ops, in application order.
     /// Each applied record names a suffix of this (`removed_len`).
     removed_pool: std.ArrayListUnmanaged(EventId),
+    /// Snapshot-origin events loaded on demand for cross-snapshot `unapply`.
+    /// `history_loaded` starts true for a fresh/empty doc; a restored non-empty
+    /// snapshot starts false and needs `loadHistory(ops)` (fetched from the
+    /// server/op log) before `unapply` may cross the snapshot boundary.
+    history_loaded: bool = true,
+    base_events: std.ArrayListUnmanaged(BaseEvent) = .empty,
+    base_targets: std.ArrayListUnmanaged(Target) = .empty,
+    base_removed: std.ArrayListUnmanaged(EventId) = .empty,
+    base_frontier: [MAX_DEPS]Frontier = undefined,
+    base_frontier_len: u8 = 0,
 
     pub fn init(allocator: std.mem.Allocator, replica: u16, cap: u32) !Doc {
         const c = nextPow2(@max(cap, 64));
@@ -537,6 +474,8 @@ pub const Doc = struct {
         errdefer allocator.free(ch);
         const vis = try allocator.alloc(u8, c);
         errdefer allocator.free(vis);
+        const slot_live = try allocator.alloc(u8, c);
+        errdefer allocator.free(slot_live);
         const hist_head = try allocator.alloc(u32, c);
         errdefer allocator.free(hist_head);
         @memset(replica_of, 0);
@@ -544,6 +483,7 @@ pub const Doc = struct {
         @memset(rank_of, 0);
         @memset(ch, 0);
         @memset(vis, 0);
+        @memset(slot_live, 0);
         @memset(hist_head, 0);
 
         var treap = try Treap.init(allocator, c, vis);
@@ -558,6 +498,7 @@ pub const Doc = struct {
             .rank_of = rank_of,
             .ch = ch,
             .vis = vis,
+            .slot_live = slot_live,
             .hist_head = hist_head,
             .treap = treap,
             .applied_log = .empty,
@@ -572,8 +513,12 @@ pub const Doc = struct {
         a.free(self.rank_of);
         a.free(self.ch);
         a.free(self.vis);
+        a.free(self.slot_live);
         a.free(self.hist_head);
         self.hist_entries.deinit(a);
+        self.base_events.deinit(a);
+        self.base_targets.deinit(a);
+        self.base_removed.deinit(a);
         self.treap.deinit();
         for (self.slabs.items) |*slab| {
             slab.rank.deinit(a);
@@ -710,6 +655,8 @@ pub const Doc = struct {
         errdefer a.free(ch);
         const vis = try growSlab(u8, a, self.vis, n);
         errdefer a.free(vis);
+        const slot_live = try growSlab(u8, a, self.slot_live, n);
+        errdefer a.free(slot_live);
         const hist_head = try growSlab(u32, a, self.hist_head, n);
         errdefer a.free(hist_head);
         try self.treap.grow(new_cap);
@@ -719,20 +666,42 @@ pub const Doc = struct {
         a.free(self.rank_of);
         a.free(self.ch);
         a.free(self.vis);
+        a.free(self.slot_live);
         a.free(self.hist_head);
         self.replica_of = replica_of;
         self.seq_of = seq_of;
         self.rank_of = rank_of;
         self.ch = ch;
         self.vis = vis;
+        self.slot_live = slot_live;
         self.hist_head = hist_head;
         self.treap.setVis(self.vis);
         self.cap = new_cap;
     }
 
-    /// Number of applied events (the unit `unapply` counts).
+    /// Number of applied events currently known (post-restore log + loaded
+    /// snapshot history). A restored non-empty snapshot has unknown snapshot
+    /// events until `loadHistory` is called.
     pub fn appliedCount(self: *const Doc) u32 {
-        return @intCast(self.applied_log.items.len);
+        return @intCast(self.applied_log.items.len + self.base_events.items.len);
+    }
+
+    /// True while a restored non-empty snapshot still needs its origin ops
+    /// loaded before `unapply` can cross the snapshot boundary.
+    pub fn historyPending(self: *const Doc) bool {
+        return !self.history_loaded;
+    }
+
+    fn detachSlot(self: *Doc, slot: u32) !void {
+        if (slot == 0 or slot >= self.cap or self.slot_live[slot] == 0) return error.InvalidUnapply;
+        const idx = self.treap.indexOf(slot);
+        self.treap.removeRange(idx, 1);
+        self.slot_live[slot] = 0;
+        self.hist_head[slot] = 0;
+    }
+
+    fn trimDeadTail(self: *Doc) void {
+        while (self.len > 0 and self.slot_live[self.len] == 0) self.len -= 1;
     }
 
     /// Reserve slab space for `n` slots. `applyInsert` calls this once per run
@@ -758,6 +727,7 @@ pub const Doc = struct {
         self.rank_of[slot] = rank;
         self.ch[slot] = c;
         self.vis[slot] = visible;
+        self.slot_live[slot] = 1;
         self.hist_head[slot] = 0;
         self.treap.attach(slot);
         self.recordSlot(slab_ix, seq, slot);
@@ -1142,13 +1112,6 @@ pub const Doc = struct {
     /// events the batch applied — at-least-once delivery means an already-applied
     /// op in the batch is skipped, not counted — and on any error the document is
     /// restored exactly, so a payload is all-or-nothing.
-    /// Apply a batch of ops in canonical `(rank, replica, seq)` order. The core
-    /// never sorts: a new event whose key is not strictly after the last applied
-    /// event returns `error.OutOfOrder`; the driver unwinds the suffix with
-    /// `unapply` and replays in order (validating in between). Returns how many
-    /// events the batch applied — at-least-once delivery means an already-applied
-    /// op in the batch is skipped, not counted — and on any error the document is
-    /// restored exactly, so a payload is all-or-nothing.
     pub fn apply(self: *Doc, multi: MultiOp) !u32 {
         try validateUnitShape(multi.ops);
         try self.unit_ends.ensureUnusedCapacity(self.allocator, 1);
@@ -1359,66 +1322,373 @@ pub const Doc = struct {
     }
 
     fn restoreLastKey(self: *Doc) void {
-        if (self.applied_log.items.len == 0) {
-            self.last_key_rank = self.base_key_rank;
-            self.last_key_replica = self.base_key_replica;
-            self.last_key_seq = self.base_key_seq;
+        if (self.applied_log.items.len > 0) {
+            const rec = self.applied_log.items[self.applied_log.items.len - 1];
+            const id = recordId(rec);
+            self.last_key_rank = self.appliedRank(id) orelse 0;
+            self.last_key_replica = id.replica;
+            self.last_key_seq = id.seq;
             return;
         }
-        const rec = self.applied_log.items[self.applied_log.items.len - 1];
-        const id = recordId(rec);
-        self.last_key_rank = self.appliedRank(id) orelse 0;
-        self.last_key_replica = id.replica;
-        self.last_key_seq = id.seq;
+        if (self.history_loaded) {
+            if (self.base_events.items.len > 0) {
+                const ev = self.base_events.items[self.base_events.items.len - 1];
+                self.last_key_rank = ev.rank;
+                self.last_key_replica = ev.id.replica;
+                self.last_key_seq = ev.id.seq;
+            } else {
+                self.last_key_rank = 0;
+                self.last_key_replica = 0;
+                self.last_key_seq = 0;
+            }
+            return;
+        }
+        self.last_key_rank = self.base_key_rank;
+        self.last_key_replica = self.base_key_replica;
+        self.last_key_seq = self.base_key_seq;
     }
 
-    /// Un-apply the last `n` applied events. This is the v2 `revertTail` shape:
-    /// the caller drives the ordered replay; this only moves state.
-    pub fn unapply(self: *Doc, n: u32) !u32 {
-        const k: usize = @min(@as(usize, n), self.applied_log.items.len);
-        var removed: u32 = 0;
-        while (removed < k) : (removed += 1) {
-            const i = self.applied_log.items.len - 1;
-            const rec = self.applied_log.items[i];
-            switch (rec) {
-                .insert => |r| try self.unapplyInsert(r),
-                .vis => |r| {
-                    try self.unapplyVis(r);
-                    self.allocator.free(r.undo);
+    /// Load the snapshot's origin events from the op log so `unapply` can cross
+    /// the snapshot boundary. `ops` may include events the snapshot omitted
+    /// (concurrent ops the driver had not applied); membership is decided by
+    /// the snapshot's own provenance (`isApplied`). The events that do belong
+    /// are validated against the snapshot and sorted into canonical application
+    /// order. Call right after restore, before applying new ops.
+    pub fn loadHistory(self: *Doc, ops: []const Op) !void {
+        if (self.history_loaded) return error.HistoryAlreadyLoaded;
+        if (self.applied_log.items.len != 0) return error.InvalidHistory;
+        const aa = self.allocator;
+
+        var members = std.ArrayListUnmanaged(*const Op).empty;
+        defer members.deinit(aa);
+        for (ops) |*op| {
+            if (self.isApplied(op.id())) try members.append(aa, op);
+        }
+        std.sort.pdq(*const Op, members.items, {}, struct {
+            fn lt(_: void, a: *const Op, b: *const Op) bool {
+                return keyCompare(
+                    a.rank(),
+                    a.id().replica,
+                    a.id().seq,
+                    b.rank(),
+                    b.id().replica,
+                    b.id().seq,
+                ) == .lt;
+            }
+        }.lt);
+
+        self.base_events.clearRetainingCapacity();
+        self.base_targets.clearRetainingCapacity();
+        self.base_removed.clearRetainingCapacity();
+        errdefer {
+            self.base_events.clearRetainingCapacity();
+            self.base_targets.clearRetainingCapacity();
+            self.base_removed.clearRetainingCapacity();
+            self.history_loaded = false;
+        }
+
+        const claimed = try aa.alloc(u8, self.cap);
+        defer aa.free(claimed);
+        @memset(claimed, 0);
+
+        var seen = std.AutoHashMapUnmanaged(u64, void).empty;
+        defer seen.deinit(aa);
+        try seen.ensureTotalCapacity(aa, @intCast(members.items.len));
+
+        var sim = FrontierSim{};
+        for (members.items) |op| {
+            const id = op.id();
+            const rank = op.rank();
+            const key = id.key();
+            if (seen.contains(key)) return error.InvalidHistory;
+            for (op.deps()) |dep| {
+                if (!seen.contains(dep.key())) return error.InvalidHistory;
+            }
+            const removed_start = self.base_removed.items.len;
+            for (op.deps()) |dep| {
+                if (sim.remove(dep.key())) try self.base_removed.append(aa, dep);
+            }
+            const removed_len: u8 = @intCast(self.base_removed.items.len - removed_start);
+            if (self.appliedRank(id) != rank) return error.InvalidHistory;
+            switch (op.*) {
+                .insert => |o| {
+                    if (o.text.len == 0) return error.InvalidHistory;
+                    if (@as(u64, id.seq) + o.text.len - 1 > std.math.maxInt(u32)) {
+                        return error.InvalidHistory;
+                    }
+                    for (o.text, 0..) |c, i| {
+                        const seq = id.seq + @as(u32, @intCast(i));
+                        const slot = self.slotOf(id.replica, seq);
+                        if (slot == 0 or slot >= self.cap or self.slot_live[slot] == 0) {
+                            return error.InvalidHistory;
+                        }
+                        if (self.replica_of[slot] != id.replica or self.seq_of[slot] != seq) {
+                            return error.InvalidHistory;
+                        }
+                        if (self.rank_of[slot] != rank or self.ch[slot] != c) {
+                            return error.InvalidHistory;
+                        }
+                        if (claimed[slot] != 0) return error.InvalidHistory;
+                        claimed[slot] = 1;
+                    }
+                    try self.base_events.append(aa, .{
+                        .id = id,
+                        .rank = rank,
+                        .kind = .insert,
+                        .text_len = @intCast(o.text.len),
+                        .target_start = @intCast(self.base_targets.items.len),
+                        .removed_start = @intCast(removed_start),
+                        .removed_len = removed_len,
+                    });
+                },
+                .hide, .show => |o| {
+                    const visible: u8 = if (op.* == .show) 1 else 0;
+                    if (o.targets.len == 0) return error.InvalidHistory;
+                    const target_start = self.base_targets.items.len;
+                    for (o.targets) |t| {
+                        if (t.len == 0) return error.InvalidHistory;
+                        const end_seq = @as(u64, t.id.seq) + t.len - 1;
+                        if (end_seq > std.math.maxInt(u32)) return error.InvalidHistory;
+                        var i: u32 = 0;
+                        while (i < t.len) : (i += 1) {
+                            const slot = self.slotOf(t.id.replica, t.id.seq + i);
+                            if (slot == 0 or slot >= self.cap or self.slot_live[slot] == 0) {
+                                return error.InvalidHistory;
+                            }
+                            var found = false;
+                            var h = self.hist_head[slot];
+                            while (h != 0) {
+                                const e = self.hist_entries.items[h - 1];
+                                if (e.id.eql(id)) {
+                                    found = true;
+                                    break;
+                                }
+                                h = e.prev;
+                            }
+                            if (!found) return error.InvalidHistory;
+                        }
+                        try self.base_targets.append(aa, t);
+                    }
+                    const target_count: u32 = @intCast(self.base_targets.items.len - target_start);
+                    try self.base_events.append(aa, .{
+                        .id = id,
+                        .rank = rank,
+                        .kind = if (visible == 0) .hide else .show,
+                        .visible = visible,
+                        .target_start = @intCast(target_start),
+                        .target_count = target_count,
+                        .removed_start = @intCast(removed_start),
+                        .removed_len = removed_len,
+                    });
                 },
             }
-            // Pop only once the fold matches again: a defensive error must not
-            // leave the log describing a document it no longer describes.
-            self.applied_log.items.len = i;
+            try sim.put(.{ .replica = id.replica, .seq = id.seq, .rank = rank });
+            seen.putAssumeCapacity(key, {});
         }
-        while (self.unit_ends.items.len > 0 and
-            self.unit_ends.items[self.unit_ends.items.len - 1] > self.applied_log.items.len)
-        {
-            _ = self.unit_ends.pop();
+
+        // Every live snapshot node must be claimed by exactly one insert event.
+        var s = self.treap.first();
+        while (s != 0) : (s = self.treap.next(s)) {
+            if (s >= self.cap or claimed[s] == 0) return error.InvalidHistory;
+        }
+        // Every history entry and frontier head must belong to a loaded event.
+        for (self.hist_entries.items) |e| {
+            if (!seen.contains(e.id.key())) return error.InvalidHistory;
+        }
+        for (self.base_frontier[0..self.base_frontier_len]) |f| {
+            if (!seen.contains(eventKey(f.replica, f.seq))) return error.InvalidHistory;
+        }
+        // The simulated frontier must equal the snapshot version exactly.
+        if (sim.len != self.base_frontier_len) return error.InvalidHistory;
+        for (sim.items[0..sim.len], self.base_frontier[0..self.base_frontier_len]) |a, b| {
+            if (a.replica != b.replica or a.seq != b.seq or a.rank != b.rank) {
+                return error.InvalidHistory;
+            }
+        }
+        if (self.base_events.items.len > 0) {
+            const last = self.base_events.items[self.base_events.items.len - 1];
+            // Snapshot provenance records every consumed seq of an insert run,
+            // so compare the run's last seq against the provenance max; the
+            // event's canonical key is its start seq.
+            const last_seq = last.id.seq + (if (last.kind == .insert) last.text_len - 1 else 0);
+            if (last.rank != self.base_key_rank or last.id.replica != self.base_key_replica or last_seq != self.base_key_seq) {
+                return error.InvalidHistory;
+            }
+        }
+        self.history_loaded = true;
+    }
+
+    /// Un-apply the last `n` applied events in exact global application order.
+    /// Events in the post-restore applied log unwind through their undo records;
+    /// crossing into the restored snapshot requires its origin ops to have been
+    /// loaded with `loadHistory`. Slots/history entries that cannot be peeled
+    /// off the allocation tail become unreachable holes and are compacted away
+    /// by the next snapshot.
+    pub fn unapply(self: *Doc, n: u32) !u32 {
+        const log_len = self.applied_log.items.len;
+        if (n > log_len and !self.history_loaded) return error.NeedHistory;
+        const known: u32 = @intCast(log_len + self.base_events.items.len);
+        var remaining: u32 = @min(n, known);
+        var removed: u32 = 0;
+        if (remaining > 0 and log_len > 0) {
+            const take: u32 = @min(remaining, @as(u32, @intCast(log_len)));
+            var done: u32 = 0;
+            while (done < take) : (done += 1) {
+                const i = self.applied_log.items.len - 1;
+                const rec = self.applied_log.items[i];
+                switch (rec) {
+                    .insert => |r| try self.unapplyInsert(r),
+                    .vis => |r| {
+                        try self.unapplyVis(r);
+                        self.allocator.free(r.undo);
+                    },
+                }
+                // Pop only once the fold matches again: a defensive error must
+                // not leave the log describing a document it no longer does.
+                self.applied_log.items.len = i;
+            }
+            remaining -= take;
+            removed += take;
+            while (self.unit_ends.items.len > 0 and
+                self.unit_ends.items[self.unit_ends.items.len - 1] > self.applied_log.items.len)
+            {
+                _ = self.unit_ends.pop();
+            }
+        }
+        if (remaining > 0) {
+            const take_base: u32 = @min(remaining, @as(u32, @intCast(self.base_events.items.len)));
+            var bdone: u32 = 0;
+            while (bdone < take_base) : (bdone += 1) {
+                const ev = self.base_events.items[self.base_events.items.len - 1];
+                try self.unapplyBaseEvent(ev);
+                removed += 1;
+            }
         }
         if (removed > 0) self.restoreLastKey();
         return removed;
     }
 
+    fn unapplyBaseEvent(self: *Doc, ev: BaseEvent) !void {
+        if (ev.target_start > self.base_targets.items.len) return error.InvalidUnapply;
+        if (ev.target_count > self.base_targets.items.len - ev.target_start) return error.InvalidUnapply;
+        if (ev.removed_start > self.base_removed.items.len) return error.InvalidUnapply;
+        if (ev.removed_len > self.base_removed.items.len - ev.removed_start) return error.InvalidUnapply;
+        if (self.frontier_len == 0) return error.InvalidUnapply;
+        if (@as(usize, self.frontier_len) - 1 + ev.removed_len > MAX_DEPS) return error.InvalidUnapply;
+        switch (ev.kind) {
+            .insert => {
+                var i: u32 = 0;
+                while (i < ev.text_len) : (i += 1) {
+                    const seq = ev.id.seq + i;
+                    const slot = self.slotOf(ev.id.replica, seq);
+                    if (slot == 0 or slot >= self.cap or self.slot_live[slot] == 0 or self.hist_head[slot] != 0) {
+                        return error.InvalidUnapply;
+                    }
+                }
+                i = 0;
+                while (i < ev.text_len) : (i += 1) {
+                    const seq = ev.id.seq + i;
+                    const slot = self.slotOf(ev.id.replica, seq);
+                    try self.detachSlot(slot);
+                    self.forget(.{ .replica = ev.id.replica, .seq = seq });
+                }
+                self.trimDeadTail();
+            },
+            .hide, .show => {
+                const targets = self.base_targets.items[ev.target_start .. ev.target_start + ev.target_count];
+                // Validate every distinct target slot still has this event at
+                // its chain head before mutating anything, so a bad history
+                // cannot leave the document half-unwound.
+                var checked = std.ArrayListUnmanaged(u32).empty;
+                defer checked.deinit(self.allocator);
+                for (targets) |t| {
+                    if (t.len == 0) return error.InvalidUnapply;
+                    var i: u32 = 0;
+                    while (i < t.len) : (i += 1) {
+                        const slot = self.slotOf(t.id.replica, t.id.seq + i);
+                        if (slot == 0) return error.InvalidUnapply;
+                        var dup = false;
+                        for (checked.items) |seen_slot| {
+                            if (seen_slot == slot) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) continue;
+                        const head = self.hist_head[slot];
+                        if (head == 0 or !self.hist_entries.items[head - 1].id.eql(ev.id)) {
+                            return error.InvalidUnapply;
+                        }
+                        try checked.append(self.allocator, slot);
+                    }
+                }
+                for (checked.items) |slot| {
+                    const e = self.hist_entries.items[self.hist_head[slot] - 1];
+                    self.hist_head[slot] = e.prev;
+                    const new_vis: u8 = if (e.prev != 0) self.hist_entries.items[e.prev - 1].visible else 1;
+                    if (self.vis[slot] != new_vis) {
+                        self.vis[slot] = new_vis;
+                        self.treap.updateVis(slot);
+                    }
+                }
+                self.forget(ev.id);
+            },
+        }
+        const removed_slice = self.base_removed.items[ev.removed_start .. ev.removed_start + ev.removed_len];
+        try self.restoreFrontier(removed_slice, ev.id);
+        self.max_rank = self.frontierRank() - 1;
+        self.base_targets.items.len = ev.target_start;
+        self.base_removed.items.len = ev.removed_start;
+        _ = self.base_events.pop();
+    }
+
     fn unapplyInsert(self: *Doc, rec: InsertRec) !void {
         const n = rec.text_len;
         const first = rec.first_slot;
-        // Any later op has already been reverted, so this run is the last slots.
-        if (n == 0 or first + n - 1 != self.len) return error.InvalidUnapply;
+        if (n == 0) return error.InvalidUnapply;
         if (rec.removed_len > self.removed_pool.items.len) return error.InvalidUnapply;
         if (@as(usize, self.frontier_len) - 1 + rec.removed_len > MAX_DEPS) return error.InvalidUnapply;
-        const idx = self.treap.indexOf(first);
-        self.treap.removeRange(idx, n);
-        self.len = first - 1;
-        // Clear the dense entries for the run. This used to rebuild the whole
-        // id table, which made undoing one character O(document).
+        // Preflight: every slot of the run must still be live, or a partial
+        // detach on a corrupt record would lose half an op.
+        var j: u32 = 0;
+        while (j < n) : (j += 1) {
+            const slot = self.slotOf(rec.id.replica, rec.id.seq + j);
+            if (slot == 0 or slot >= self.cap or self.slot_live[slot] == 0) {
+                return error.InvalidUnapply;
+            }
+        }
+        // Fast path: the whole run is the live allocation tail, so detach it
+        // contiguously and slide the watermark back.
+        if (first != 0 and first + n - 1 == self.len and first + n - 1 < self.cap and self.slot_live[first + n - 1] == 1) {
+            const idx = self.treap.indexOf(first);
+            self.treap.removeRange(idx, n);
+            var k: u32 = 0;
+            while (k < n) : (k += 1) {
+                self.slot_live[first + k] = 0;
+                self.hist_head[first + k] = 0;
+            }
+            self.len = first - 1;
+            self.trimDeadTail();
+        } else {
+            try self.detachRun(rec, n);
+        }
+        // Clear the dense entries for every char seq in the run.
         var i: u32 = 0;
         while (i < n) : (i += 1) self.forget(.{ .replica = rec.id.replica, .seq = rec.id.seq + i });
-        if (rec.removed_len > self.removed_pool.items.len) return error.InvalidUnapply;
         const start = self.removed_pool.items.len - rec.removed_len;
         try self.restoreFrontier(self.removed_pool.items[start..], rec.id);
         self.removed_pool.items.len = start;
         self.max_rank = self.frontierRank() - 1;
+    }
+
+    fn detachRun(self: *Doc, rec: InsertRec, n: u32) !void {
+        var j: u32 = 0;
+        while (j < n) : (j += 1) {
+            const slot = self.slotOf(rec.id.replica, rec.id.seq + j);
+            if (slot == 0 or self.slot_live[slot] == 0) return error.InvalidUnapply;
+            try self.detachSlot(slot);
+        }
+        self.trimDeadTail();
     }
 
     fn unapplyVis(self: *Doc, rec: VisRec) !void {
@@ -1827,6 +2097,120 @@ pub const Doc = struct {
         return out.toOwnedSlice(allocator);
     }
 
+    /// Was `slot` visible at historical address `addr`? Walks the slot's
+    /// per-char history newest -> oldest; the newest entry covered by `addr`
+    /// is the winner, and no covered entry means born-visible. Read-only: this
+    /// never changes `vis` or applies anything.
+    fn slotVisibleAt(self: *const Doc, slot: u32, addr: *const Address) bool {
+        var h = self.hist_head[slot];
+        while (h != 0) {
+            const e = self.hist_entries.items[h - 1];
+            if (addr.includesId(e.id)) return e.visible != 0;
+            h = e.prev;
+        }
+        return true;
+    }
+
+    /// Read-only visibility of `id` at a historical address. Null means the id
+    /// is not part of the current retained document.
+    pub fn visibleAt(self: *Doc, id: EventId, addr: *const Address) ?bool {
+        const slot = self.slotOf(id.replica, id.seq);
+        if (slot == 0 or slot >= self.cap or self.slot_live[slot] == 0) return null;
+        return self.slotVisibleAt(slot, addr);
+    }
+
+    fn rangeSlots(self: *Doc, start: ?EventId, end: ?EventId) !struct { first: u32, last: ?u32 } {
+        if (start) |sid| {
+            const slot = self.slotOf(sid.replica, sid.seq);
+            if (slot == 0 or self.slot_live[slot] == 0) return error.UnknownId;
+        }
+        if (end) |eid| {
+            const slot = self.slotOf(eid.replica, eid.seq);
+            if (slot == 0 or self.slot_live[slot] == 0) return error.UnknownId;
+        }
+        const first: u32 = if (start) |sid|
+            self.slotOf(sid.replica, sid.seq)
+        else
+            self.treap.first();
+        if (first == 0) {
+            // Empty document: only an unbounded whole-doc range is valid.
+            if (start != null or end != null) return error.UnknownId;
+            return .{ .first = 0, .last = null };
+        }
+        const last: ?u32 = if (end) |eid| self.slotOf(eid.replica, eid.seq) else null;
+        if (start != null and end != null) {
+            if (self.treap.indexOf(first) > self.treap.indexOf(last.?)) return error.InvalidRange;
+        }
+        return .{ .first = first, .last = last };
+    }
+
+    /// Content address (causal version vector) of the inclusive span
+    /// `[start, end]`, or the whole document when both are null. Aggregates the
+    /// max seq per replica over every char id and visibility-history event in
+    /// the span. Read-only. A stored address is a historical view pointer, not
+    /// a restore token: the engine never applies old ops to satisfy it.
+    pub fn addrOf(self: *Doc, start: ?EventId, end: ?EventId) !Address {
+        var addr = Address.init(self.allocator);
+        errdefer addr.deinit();
+        const bounds = try self.rangeSlots(start, end);
+        if (bounds.first == 0) return addr;
+        var slot = bounds.first;
+        while (true) {
+            try addr.advance(self.replica_of[slot], self.seq_of[slot]);
+            var h = self.hist_head[slot];
+            while (h != 0) {
+                const e = self.hist_entries.items[h - 1];
+                try addr.advance(e.id.replica, e.id.seq);
+                h = e.prev;
+            }
+            if (bounds.last) |es| {
+                if (slot == es) break;
+            }
+            slot = self.treap.next(slot);
+            if (slot == 0) {
+                if (bounds.last != null) return error.InvalidRange;
+                break;
+            }
+        }
+        return addr;
+    }
+
+    /// Read-only historical render: the inclusive span `[start, end]` (or the
+    /// whole document when both null) as it existed at `addr`. Nodes inserted
+    /// after the address are omitted and each node's visibility is resolved
+    /// from its per-char history at `addr`. This never mutates the document or
+    /// restores old ops; content restoration is a separate in-order undo/edit
+    /// decision.
+    pub fn renderAtAlloc(
+        self: *Doc,
+        allocator: std.mem.Allocator,
+        addr: *const Address,
+        start: ?EventId,
+        end: ?EventId,
+    ) ![]u16 {
+        const bounds = try self.rangeSlots(start, end);
+        if (bounds.first == 0) return allocator.alloc(u16, 0);
+        var out = std.ArrayListUnmanaged(u16).empty;
+        errdefer out.deinit(allocator);
+        var slot = bounds.first;
+        while (true) {
+            if (addr.includes(self.replica_of[slot], self.seq_of[slot]) and
+                self.slotVisibleAt(slot, addr))
+            {
+                try out.append(allocator, self.ch[slot]);
+            }
+            if (bounds.last) |es| {
+                if (slot == es) break;
+            }
+            slot = self.treap.next(slot);
+            if (slot == 0) {
+                if (bounds.last != null) return error.InvalidRange;
+                break;
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     // ── snapshot ───────────────────────────────────────────────────────────
 
     pub fn snapshotAlloc(self: *Doc, allocator: std.mem.Allocator) !Snapshot {
@@ -2030,6 +2414,8 @@ pub const Doc = struct {
             const ix = try doc.ensureSeq(v.replica, v.seq);
             doc.recordRank(ix, v.seq, v.rank);
         }
+        doc.base_frontier_len = doc.frontier_len;
+        @memcpy(doc.base_frontier[0..doc.frontier_len], doc.frontier[0..doc.frontier_len]);
         // Include the frontier heads and history entries: a hide/show with the
         // highest rank is not in snap.rank, and a too-low max_rank would seed a
         // later local op with an already-used rank and flip an LWW tie.
@@ -2074,6 +2460,9 @@ pub const Doc = struct {
         doc.last_key_rank = key_rank;
         doc.last_key_replica = key_replica;
         doc.last_key_seq = key_seq;
+        // A non-empty snapshot needs its origin ops loaded before unapply can
+        // cross the snapshot boundary; an empty snapshot has nothing to load.
+        doc.history_loaded = snap.rank.len == 0 and snap.hist_replica.len == 0 and snap.version.len == 0;
         return doc;
     }
 };
@@ -2084,6 +2473,14 @@ fn expectRender(doc: *Doc, expected: []const u8) !void {
     const got = try doc.renderAlloc(std.testing.allocator);
     defer std.testing.allocator.free(got);
     var exp: [256]u16 = undefined;
+    for (expected, 0..) |c, i| exp[i] = c;
+    try std.testing.expectEqualSlices(u16, exp[0..expected.len], got);
+}
+
+fn expectRenderAt(doc: *Doc, addr: *const Address, start: ?EventId, end: ?EventId, expected: []const u8) !void {
+    const got = try doc.renderAtAlloc(std.testing.allocator, addr, start, end);
+    defer std.testing.allocator.free(got);
+    var exp: [512]u16 = undefined;
     for (expected, 0..) |c, i| exp[i] = c;
     try std.testing.expectEqualSlices(u16, exp[0..expected.len], got);
 }
@@ -2598,10 +2995,10 @@ test "apply failures do not mutate the document" {
     try std.testing.expectError(error.EmptyHide, doc.localHide(0, 0, &hbuf));
 }
 
-test "unapply(0) is a no-op and a restored doc has nothing to unapply" {
+test "unapply(0) is a no-op and a restored doc needs history to cross the snapshot" {
     var doc = try Doc.init(std.testing.allocator, 1, 64);
     defer doc.deinit();
-    _ = try doc.localInsert(0, &[_]u16{'a'});
+    const ins = try doc.localInsert(0, &[_]u16{'a'});
     try std.testing.expectEqual(@as(u32, 0), try doc.unapply(0));
     try expectRender(&doc, "a");
 
@@ -2609,8 +3006,13 @@ test "unapply(0) is a no-op and a restored doc has nothing to unapply" {
     defer snap.deinit();
     var restored = try Doc.fromSnapshot(std.testing.allocator, &snap, 2);
     defer restored.deinit();
+    try std.testing.expectEqual(@as(u32, 0), try restored.unapply(0));
+    try std.testing.expectError(error.NeedHistory, restored.unapply(1));
+    const history = [_]Op{.{ .insert = ins }};
+    try restored.loadHistory(&history);
+    try std.testing.expectEqual(@as(u32, 1), try restored.unapply(1));
+    try expectRender(&restored, "");
     try std.testing.expectEqual(@as(u32, 0), try restored.unapply(1));
-    try expectRender(&restored, "a");
 }
 
 test "frontier deps are emitted in key order" {
@@ -2995,6 +3397,172 @@ test "visible index, neighbours and ranged render" {
     // Unknown id / inverted range are errors, not empty strings.
     try std.testing.expectError(error.UnknownId, doc.renderRangeAlloc(std.testing.allocator, a, .{ .replica = 9, .seq = 1 }));
     try std.testing.expectError(error.InvalidRange, doc.renderRangeAlloc(std.testing.allocator, d, a));
+}
+
+test "addrOf round-trips through renderAt for the whole doc and a range" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const ins = try doc.localInsert(0, &[_]u16{ 'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd' });
+
+    var full = try doc.addrOf(null, null);
+    defer full.deinit();
+    try expectRenderAt(&doc, &full, null, null, "hello world");
+
+    // Inclusive range "hello": start == 'h', end == 'o'.
+    const start = EventId{ .replica = 1, .seq = ins.id.seq };
+    const end = EventId{ .replica = 1, .seq = ins.id.seq + 4 };
+    var range_addr = try doc.addrOf(start, end);
+    defer range_addr.deinit();
+    try expectRenderAt(&doc, &range_addr, start, end, "hello");
+
+    // A single-char range is valid in v3 (inclusive endpoints).
+    const solo = EventId{ .replica = 1, .seq = ins.id.seq + 1 };
+    var solo_addr = try doc.addrOf(solo, solo);
+    defer solo_addr.deinit();
+    try expectRenderAt(&doc, &solo_addr, solo, solo, "e");
+
+    // One-sided ranges: start..end-of-doc, start-of-doc..end.
+    try expectRenderAt(&doc, &full, end, null, "o world");
+    try expectRenderAt(&doc, &full, null, start, "h");
+}
+
+test "renderAt is a read-only historical view across replicas, hides and inserts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var r1 = try Doc.init(std.testing.allocator, 1, 64);
+    defer r1.deinit();
+    const ins = try r1.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
+    const b_id = r1.idAt(1) orelse return error.NoB;
+    const c_id = r1.idAt(2) orelse return error.NoC;
+
+    var early = try r1.addrOf(null, null);
+    defer early.deinit();
+    var early_b = try r1.addrOf(b_id, b_id);
+    defer early_b.deinit();
+
+    var r2 = try Doc.init(std.testing.allocator, 2, 64);
+    defer r2.deinit();
+    _ = try r2.apply(MultiOp.init(&.{.{ .insert = ins }}));
+    const hide_op = try r2.localHideTargets(&[_]Target{.{ .id = b_id, .len = 1 }});
+    _ = try r1.apply(MultiOp.init(&.{.{ .hide = hide_op }}));
+    try expectRender(&r1, "ac");
+
+    var mid = try r1.addrOf(null, null);
+    defer mid.deinit();
+    const z_text = try aa.dupe(u16, &[_]u16{'Z'});
+    const z_op = try r2.localInsert(1, z_text); // after a, before c
+    _ = try r1.apply(MultiOp.init(&.{.{ .insert = z_op }}));
+    try expectRender(&r1, "aZc");
+    var now = try r1.addrOf(null, null);
+    defer now.deinit();
+
+    var before = try r1.snapshotAlloc(aa);
+    defer before.deinit();
+
+    // At the early address (before r2 existed in the view): original text.
+    try expectRenderAt(&r1, &early, null, null, "abc");
+    // Early range b..c shows the now-hidden char b as it was then.
+    try expectRenderAt(&r1, &early, b_id, c_id, "bc");
+    try expectRenderAt(&r1, &early_b, b_id, b_id, "b");
+    // At the middle address: hide included, Z not inserted yet.
+    try expectRenderAt(&r1, &mid, null, null, "ac");
+    // At the current address: the current text.
+    try expectRenderAt(&r1, &now, null, null, "aZc");
+
+    // Visible bits are queried historically too, without mutating anything.
+    try std.testing.expectEqual(true, r1.visibleAt(b_id, &early).?);
+    try std.testing.expectEqual(false, r1.visibleAt(b_id, &mid).?);
+    try std.testing.expectEqual(false, r1.visibleAt(b_id, &now).?);
+
+    var after = try r1.snapshotAlloc(aa);
+    defer after.deinit();
+    try expectSnapshotStateEq(&before, &after);
+    try expectRender(&r1, "aZc");
+}
+
+test "addrOf is precise and moves on visibility or in-span edits" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c', 'd' });
+    const a_id = doc.idAt(0) orelse return error.NoA;
+    const b_id = doc.idAt(1) orelse return error.NoB;
+
+    var before = try doc.addrOf(a_id, b_id);
+    defer before.deinit();
+
+    // Insert into the "cd" half: the "ab" span's address stays put.
+    _ = try doc.localInsert(3, &[_]u16{'X'});
+    var after_outside = try doc.addrOf(a_id, b_id);
+    defer after_outside.deinit();
+    try std.testing.expect(Address.eql(&before, &after_outside));
+
+    // Insert between a and b: the span changed.
+    _ = try doc.localInsert(1, &[_]u16{'Y'});
+    var after_inside = try doc.addrOf(a_id, b_id);
+    defer after_inside.deinit();
+    try std.testing.expect(!Address.eql(&before, &after_inside));
+
+    // Hide inside the span advances its address; a hide outside does not.
+    const hide = try doc.localHideTargets(&[_]Target{.{ .id = b_id, .len = 1 }});
+    var after_hide = try doc.addrOf(a_id, b_id);
+    defer after_hide.deinit();
+    try std.testing.expect(after_hide.maxSeq(1) >= hide.id.seq);
+
+    const c_id = doc.idAt(3) orelse return error.NoC; // c after Y insert (a Y b c ...)
+    _ = try doc.localHideTargets(&[_]Target{.{ .id = c_id, .len = 1 }});
+    var after_outside_hide = try doc.addrOf(a_id, b_id);
+    defer after_outside_hide.deinit();
+    try std.testing.expect(Address.eql(&after_hide, &after_outside_hide));
+}
+
+test "addrOf and renderAt reject unknown ids and inverted ranges" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    var empty = try doc.addrOf(null, null);
+    defer empty.deinit();
+    const empty_out = try doc.renderAtAlloc(std.testing.allocator, &empty, null, null);
+    defer std.testing.allocator.free(empty_out);
+    try std.testing.expectEqual(@as(usize, 0), empty_out.len);
+    const ghost = EventId{ .replica = 99, .seq = 99 };
+    try std.testing.expectError(error.UnknownId, doc.addrOf(ghost, null));
+    try std.testing.expectError(error.UnknownId, doc.renderAtAlloc(std.testing.allocator, &empty, ghost, null));
+
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
+    const a_id = doc.idAt(0) orelse return error.NoA;
+    const c_id = doc.idAt(2) orelse return error.NoC;
+    var addr = try doc.addrOf(null, null);
+    defer addr.deinit();
+    try std.testing.expectError(error.InvalidRange, doc.addrOf(c_id, a_id));
+    try std.testing.expectError(error.InvalidRange, doc.renderAtAlloc(std.testing.allocator, &addr, c_id, a_id));
+    try std.testing.expectError(error.UnknownId, doc.addrOf(a_id, ghost));
+    try std.testing.expectError(error.UnknownId, doc.renderAtAlloc(std.testing.allocator, &addr, a_id, ghost));
+}
+
+test "renderAt reads a restored snapshot's retained history without loading ops" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    _ = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
+    var early = try doc.addrOf(null, null);
+    defer early.deinit();
+    const b_id = doc.idAt(1) orelse return error.NoB;
+    _ = try doc.localHideTargets(&[_]Target{.{ .id = b_id, .len = 1 }});
+    var late = try doc.addrOf(null, null);
+    defer late.deinit();
+    const snap = try doc.snapshotAlloc(aa);
+
+    var restored = try Doc.fromSnapshot(std.testing.allocator, &snap, 2);
+    defer restored.deinit();
+    try std.testing.expect(restored.historyPending());
+    try expectRenderAt(&restored, &early, null, null, "abc");
+    try expectRenderAt(&restored, &late, null, null, "ac");
+    try std.testing.expectEqual(true, restored.visibleAt(b_id, &early).?);
+    try std.testing.expectEqual(false, restored.visibleAt(b_id, &late).?);
 }
 
 test "op bounds name the region a payload changes" {
@@ -3544,29 +4112,7 @@ test "per-slot visibility history is recorded oldest-to-newest and restored" {
     try expectSnapshotStateEq(&snap, &restored_snap);
 }
 
-test "SkipSet normalizes ranges" {
-    const input = [_]SkipRange{
-        .{ .replica = 2, .seq_start = 8, .seq_len = 2 },
-        .{ .replica = 1, .seq_start = 3, .seq_len = 4 },
-        .{ .replica = 1, .seq_start = 1, .seq_len = 2 },
-        .{ .replica = 1, .seq_start = 5, .seq_len = 3 },
-        .{ .replica = 2, .seq_start = 1, .seq_len = 0 },
-    };
-    var skip = try SkipSet.init(std.testing.allocator, &input);
-    defer skip.deinit();
-    try std.testing.expect(skip.contains(1, 1));
-    try std.testing.expect(skip.contains(1, 2));
-    try std.testing.expect(skip.contains(1, 3));
-    try std.testing.expect(skip.contains(1, 7));
-    try std.testing.expect(!skip.contains(1, 8));
-    try std.testing.expect(skip.contains(2, 8));
-    try std.testing.expect(skip.contains(2, 9));
-    try std.testing.expect(!skip.contains(2, 10));
-    try std.testing.expect(!skip.contains(3, 1));
-    try std.testing.expectEqual(@as(usize, 2), skip.ranges.len);
-}
-
-test "snapshot rewind drops skipped nodes and history at earlier versions" {
+test "unified unapply crosses the snapshot boundary to every recorded prefix" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -3576,6 +4122,7 @@ test "snapshot rewind drops skipped nodes and history at earlier versions" {
 
     var ops = std.ArrayListUnmanaged(Op).empty;
     var snaps = std.ArrayListUnmanaged(Snapshot).empty;
+    try snaps.append(aa, try doc.snapshotAlloc(aa));
 
     const T = struct {
         fn record(a: std.mem.Allocator, d: *Doc, o: *std.ArrayListUnmanaged(Op), op: Op, s: *std.ArrayListUnmanaged(Snapshot)) !void {
@@ -3603,54 +4150,49 @@ test "snapshot rewind drops skipped nodes and history at earlier versions" {
     try T.record(aa, &doc, &ops, .{ .insert = ins_z }, &snaps);
     try expectRender(&doc, "aZb");
 
-    // Helper: ranges for a suffix of ops.
-    const skip_suffix = struct {
-        fn build(a: std.mem.Allocator, all: []const Op, from: usize) !SkipSet {
-            const ranges = try a.alloc(SkipRange, all.len - from);
-            for (all[from..], 0..) |op, i| {
-                ranges[i] = switch (op) {
-                    .insert => |o| .{ .replica = o.id.replica, .seq_start = o.id.seq, .seq_len = @intCast(o.text.len) },
-                    .hide, .show => |o| .{ .replica = o.id.replica, .seq_start = o.id.seq, .seq_len = 1 },
-                };
-            }
-            return SkipSet.init(a, ranges);
-        }
-    }.build;
-
-    // Every earlier prefix must come back state-for-state.
+    const final_snap = snaps.items[snaps.items.len - 1];
     var target: usize = 0;
     while (target < snaps.items.len) : (target += 1) {
-        var skip = try skip_suffix(aa, ops.items, target + 1);
-        defer skip.deinit();
-        var derived = try snaps.items[snaps.items.len - 1].rewindAlloc(aa, &skip, snaps.items[target].version);
+        var restored = try Doc.fromSnapshot(std.testing.allocator, &final_snap, 1);
+        defer restored.deinit();
+        try std.testing.expect(restored.historyPending());
+        const diff: u32 = @intCast(ops.items.len - target);
+        if (diff > 0) try std.testing.expectError(error.NeedHistory, restored.unapply(diff));
+        try restored.loadHistory(ops.items);
+        try std.testing.expect(!restored.historyPending());
+        try std.testing.expectError(error.HistoryAlreadyLoaded, restored.loadHistory(ops.items));
+        try std.testing.expectEqual(diff, try restored.unapply(diff));
+        var derived = try restored.snapshotAlloc(aa);
         defer derived.deinit();
         try expectSnapshotStateEq(&snaps.items[target], &derived);
+        try std.testing.expectEqual(@as(u32, @intCast(target)), restored.appliedCount());
     }
 
-    // Target right after the first hide: b hidden, c visible, and only the
-    // hide_b history entry survives.
-    var skip1 = try skip_suffix(aa, ops.items, 2);
-    defer skip1.deinit();
-    var d1 = try snaps.items[snaps.items.len - 1].rewindAlloc(aa, &skip1, snaps.items[1].version);
-    defer d1.deinit();
-    try expectSnapshotStateEq(&snaps.items[1], &d1);
-    try std.testing.expectEqual(@as(usize, 3), d1.rank.len);
-    try std.testing.expectEqual(@as(u8, 0), d1.vis[1]);
-    try std.testing.expectEqual(@as(u8, 1), d1.vis[2]);
-    try std.testing.expectEqual(@as(usize, 1), d1.hist_seq.len);
-    try std.testing.expectEqual(hide_b.id.seq, d1.hist_seq[0]);
+    // Leave only the first insert, then replay the suffix in order: the doc
+    // must return state-for-state to the final snapshot.
+    var replayed = try Doc.fromSnapshot(std.testing.allocator, &final_snap, 1);
+    defer replayed.deinit();
+    try replayed.loadHistory(ops.items);
+    try std.testing.expectEqual(@as(u32, 4), try replayed.unapply(4));
+    for (ops.items[1..]) |*op| _ = try replayed.apply(MultiOp.one(op));
+    var replayed_snap = try replayed.snapshotAlloc(aa);
+    defer replayed_snap.deinit();
+    try expectSnapshotStateEq(&final_snap, &replayed_snap);
 
-    // Target before any visibility event: born-visible slots, empty history.
-    var skip0 = try skip_suffix(aa, ops.items, 1);
-    defer skip0.deinit();
-    var d0 = try snaps.items[snaps.items.len - 1].rewindAlloc(aa, &skip0, snaps.items[0].version);
-    defer d0.deinit();
-    try expectSnapshotStateEq(&snaps.items[0], &d0);
-    try std.testing.expectEqual(@as(usize, 0), d0.hist_seq.len);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 1, 1 }, d0.vis);
+    // The post-unapply prefix target: born-visible slots, empty history.
+    var d1 = try Doc.fromSnapshot(std.testing.allocator, &final_snap, 1);
+    defer d1.deinit();
+    try d1.loadHistory(ops.items);
+    _ = try d1.unapply(4);
+    var d1_snap = try d1.snapshotAlloc(aa);
+    defer d1_snap.deinit();
+    try expectSnapshotStateEq(&snaps.items[1], &d1_snap);
+    try std.testing.expectEqual(@as(usize, 0), d1_snap.hist_seq.len);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 1, 1 }, d1_snap.vis);
+    try expectRender(&d1, "abc");
 }
 
-test "snapshot rewind filters by causal version, not key prefix" {
+test "unified unapply filters non-member ops and integrates a late concurrent op" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -3659,40 +4201,118 @@ test "snapshot rewind filters by causal version, not key prefix" {
     defer base_doc.deinit();
     const base = try base_doc.localInsert(0, &[_]u16{'a'});
 
-    // Two concurrent branches from base: X (replica 2) and Y (replica 3).
-    var x_doc = try Doc.init(std.testing.allocator, 2, 64);
-    defer x_doc.deinit();
-    _ = try x_doc.apply(MultiOp.init(&.{.{ .insert = base }}));
-    const x = try x_doc.localInsert(1, &[_]u16{'X'});
+    // Three concurrent branches at the same rank: A (rep 2), B (rep 3, the
+    // late op), C (rep 4). Canonical order is A, B, C.
+    var a_doc = try Doc.init(std.testing.allocator, 2, 64);
+    defer a_doc.deinit();
+    _ = try a_doc.apply(MultiOp.init(&.{.{ .insert = base }}));
+    const a = try a_doc.localInsert(1, &[_]u16{'A'});
 
-    var t_doc = try Doc.init(std.testing.allocator, 3, 64);
-    defer t_doc.deinit();
-    _ = try t_doc.apply(MultiOp.init(&.{.{ .insert = base }}));
-    const y = try t_doc.localInsert(1, &[_]u16{'Y'});
-    const t_snap = try t_doc.snapshotAlloc(aa); // version {Y} (excludes X)
+    var b_doc = try Doc.init(std.testing.allocator, 3, 64);
+    defer b_doc.deinit();
+    _ = try b_doc.apply(MultiOp.init(&.{.{ .insert = base }}));
+    const b = try b_doc.localInsert(1, &[_]u16{'B'});
 
-    // Head has base, X, Y in canonical key order; version {X,Y}.
-    var head = try Doc.init(std.testing.allocator, 4, 64);
-    defer head.deinit();
-    _ = try head.apply(MultiOp.init(&.{.{ .insert = base }}));
-    _ = try head.apply(MultiOp.init(&.{.{ .insert = x }}));
-    _ = try head.apply(MultiOp.init(&.{.{ .insert = y }}));
-    const head_snap = try head.snapshotAlloc(aa);
-    try expectRender(&head, "aYX");
+    var c_doc = try Doc.init(std.testing.allocator, 4, 64);
+    defer c_doc.deinit();
+    _ = try c_doc.apply(MultiOp.init(&.{.{ .insert = base }}));
+    const c = try c_doc.localInsert(1, &[_]u16{'C'});
 
-    const ranges = [_]SkipRange{.{ .replica = x.id.replica, .seq_start = x.id.seq, .seq_len = 1 }};
-    var skip = try SkipSet.init(aa, &ranges);
-    defer skip.deinit();
-    var derived = try head_snap.rewindAlloc(aa, &skip, t_snap.version);
-    defer derived.deinit();
-    try expectSnapshotStateEq(&t_snap, &derived);
-    try std.testing.expectEqual(@as(usize, 2), derived.rank.len);
+    const all_ops = [_]Op{ .{ .insert = base }, .{ .insert = a }, .{ .insert = b }, .{ .insert = c } };
 
-    // A version containing a skipped event is invalid.
-    try std.testing.expectError(
-        error.InvalidVersion,
-        head_snap.rewindAlloc(aa, &skip, head_snap.version),
-    );
+    // Snapshot S omitted B (not yet delivered): base, A, C.
+    var s_doc = try Doc.init(std.testing.allocator, 5, 64);
+    defer s_doc.deinit();
+    _ = try s_doc.apply(MultiOp.init(&.{.{ .insert = base }}));
+    _ = try s_doc.apply(MultiOp.init(&.{.{ .insert = a }}));
+    _ = try s_doc.apply(MultiOp.init(&.{.{ .insert = c }}));
+    const s_snap = try s_doc.snapshotAlloc(aa);
+
+    // Full head applied A, B, C in canonical order.
+    var full = try Doc.init(std.testing.allocator, 6, 64);
+    defer full.deinit();
+    for (&all_ops) |*op| _ = try full.apply(MultiOp.one(op));
+    const full_snap = try full.snapshotAlloc(aa);
+
+    var ba_doc = try Doc.init(std.testing.allocator, 7, 64);
+    defer ba_doc.deinit();
+    _ = try ba_doc.apply(MultiOp.init(&.{.{ .insert = base }}));
+    _ = try ba_doc.apply(MultiOp.init(&.{.{ .insert = a }}));
+    const ba_snap = try ba_doc.snapshotAlloc(aa);
+
+    // loadHistory ignores the non-member B; membership comes from provenance.
+    var restored = try Doc.fromSnapshot(std.testing.allocator, &s_snap, 9);
+    defer restored.deinit();
+    try restored.loadHistory(&all_ops);
+    try std.testing.expectEqual(@as(u32, 3), restored.appliedCount());
+    try std.testing.expectEqual(@as(u32, 1), try restored.unapply(1)); // C
+    var without_c = try restored.snapshotAlloc(aa);
+    defer without_c.deinit();
+    try expectSnapshotStateEq(&ba_snap, &without_c);
+
+    // Late B has a key inside S's range: unwind the suffix above B, apply B,
+    // replay the suffix in global order. Result equals the full head.
+    var late = try Doc.fromSnapshot(std.testing.allocator, &s_snap, 10);
+    defer late.deinit();
+    try late.loadHistory(&all_ops);
+    try std.testing.expectError(error.OutOfOrder, late.apply(MultiOp.one(&all_ops[2])));
+    try std.testing.expectEqual(@as(u32, 1), try late.unapply(1)); // C
+    try std.testing.expectEqual(@as(u32, 1), try late.apply(MultiOp.one(&all_ops[2]))); // B
+    try std.testing.expectEqual(@as(u32, 1), try late.apply(MultiOp.one(&all_ops[3]))); // C
+    var late_snap = try late.snapshotAlloc(aa);
+    defer late_snap.deinit();
+    try expectSnapshotStateEq(&full_snap, &late_snap);
+
+    // A log missing a snapshot event or repeating one is rejected.
+    const dup_ops = [_]Op{ .{ .insert = base }, .{ .insert = a }, .{ .insert = c }, .{ .insert = base } };
+    var broken = try Doc.fromSnapshot(std.testing.allocator, &s_snap, 11);
+    defer broken.deinit();
+    try std.testing.expectError(error.InvalidHistory, broken.loadHistory(all_ops[0..2]));
+    try std.testing.expectError(error.InvalidHistory, broken.loadHistory(&dup_ops));
+}
+
+test "unapply leaves holes; the next snapshot compacts them away" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const ins = try doc.localInsert(0, &[_]u16{ 'a', 'b', 'c' });
+    const b = doc.idAt(1) orelse return error.NoB;
+    const hide = try doc.localHideTargets(&[_]Target{.{ .id = b, .len = 1 }});
+    const z_text = try aa.dupe(u16, &[_]u16{'Z'});
+    const ins_z = try doc.localInsert(1, z_text);
+    try expectRender(&doc, "aZc");
+    const final_snap = try doc.snapshotAlloc(aa);
+    const ops = [_]Op{ .{ .insert = ins }, .{ .hide = hide }, .{ .insert = ins_z } };
+
+    var restored = try Doc.fromSnapshot(std.testing.allocator, &final_snap, 1);
+    defer restored.deinit();
+    try restored.loadHistory(&ops);
+    // The saved snapshot lists nodes in document order (a, Z, b, c), so the
+    // last canonical event's slot is in the middle: detaching it leaves a hole.
+    try std.testing.expectEqual(@as(u32, 1), try restored.unapply(1));
+    try expectRender(&restored, "ac");
+    try std.testing.expectEqual(@as(u32, 3), restored.totalLength());
+
+    // A new edit allocates above the hole; the doc still reports live counts.
+    const q_text = try aa.dupe(u16, &[_]u16{'Q'});
+    _ = try restored.localInsert(0, q_text);
+    try expectRender(&restored, "Qac");
+    try std.testing.expectEqual(@as(u32, 4), restored.totalLength());
+
+    // Snapshot walks the treap and drops the hole, so it is compact and
+    // round-trips to the same state.
+    var compact = try restored.snapshotAlloc(aa);
+    defer compact.deinit();
+    try std.testing.expectEqual(@as(usize, 4), compact.rank.len);
+    var back = try Doc.fromSnapshot(std.testing.allocator, &compact, 2);
+    defer back.deinit();
+    try expectRender(&back, "Qac");
+    var back_snap = try restored.snapshotAlloc(aa);
+    defer back_snap.deinit();
+    try expectSnapshotStateEq(&compact, &back_snap);
 }
 
 test "fromSnapshotForReplay and replayPreservingId rebase offline ops" {

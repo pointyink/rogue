@@ -57,10 +57,11 @@ function persistReplicaId(docId, id) {
  *   getToken: () => Promise<string>,
  *   isNewDoc?: boolean,
  *   readOnly?: boolean,
+ *   format?: 'v2' | 'v3',
  * }} opts
  * @returns {Promise<number>}
  */
-export async function resolveReplicaId({ docId, wsUrl, getToken, isNewDoc = false, readOnly = false }) {
+export async function resolveReplicaId({ docId, wsUrl, getToken, isNewDoc = false, readOnly = false, format = 'v2' }) {
   if (readOnly) {
     return Math.floor(Math.random() * 65534) + 1
   }
@@ -74,7 +75,8 @@ export async function resolveReplicaId({ docId, wsUrl, getToken, isNewDoc = fals
   }
 
   const token = await getToken()
-  const res = await fetch(`${syncBaseUrlFromWsUrl(wsUrl)}/docs/${docId}/replica`, {
+  const formatQuery = format === 'v3' ? '?format=v3' : ''
+  const res = await fetch(`${syncBaseUrlFromWsUrl(wsUrl)}/docs/${docId}/replica${formatQuery}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}` },
   })
