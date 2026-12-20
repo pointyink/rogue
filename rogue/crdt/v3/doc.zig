@@ -1201,6 +1201,7 @@ pub const Doc = struct {
             .insert => |o| @as(u64, op_id.seq) + o.text.len - 1,
             .hide, .show => op_id.seq,
         };
+        if (op_last_seq > std.math.maxInt(u32)) return error.OutOfRange;
         // Our own authoring clock must stay representable as the seq *after*
         // the op, since apply() advances next_seq past replayed own events.
         if (op_id.replica == self.replica and op_last_seq >= std.math.maxInt(u32)) return error.OutOfRange;
@@ -3625,6 +3626,25 @@ test "op bounds name the region a payload changes" {
     const after = try doc.opVisBounds(&Op{ .hide = hide });
     try std.testing.expectEqual(@as(u32, 0), after.min);
     try std.testing.expectEqual(@as(u32, 1), after.max);
+}
+
+test "foreign insert whose seq range overflows u32 is refused before indexing" {
+    // A crafted foreign insert can carry a seq near maxInt(u32) with a text
+    // run that overflows the seq space. The guard must run before @intCast so
+    // ReleaseSmall cannot truncate the end seq and index a too-small slab.
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    var text: [32]u16 = undefined;
+    for (&text, 0..) |*c, i| c.* = 'a' + @as(u16, @intCast(i));
+    const ins = InsertOp{
+        .id = .{ .replica = 9, .seq = 0xfffffff0 },
+        .rank = 1,
+        .anchor = null,
+        .text = &text,
+    };
+    try std.testing.expectError(error.OutOfRange, doc.apply(MultiOp.one(&Op{ .insert = ins })));
+    try expectRender(&doc, "");
+    try std.testing.expectEqual(@as(u32, 0), doc.appliedCount());
 }
 
 test "replaying own-replica ops advances next_seq (reload does not reuse an id)" {
