@@ -197,6 +197,36 @@ describe('v3 sync-client transport', () => {
     }))
   })
 
+  it('rejects an opaque_envelope_v0 frame on a v2 doc', async () => {
+    /** @type {Uint8Array[]} */
+    const merged = []
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      createSyncClient({
+        wsUrl: 'wss://sync.example.com/ws/doc-1',
+        docId: 'doc-1',
+        mergeOp: (p) => { merged.push(p) },
+        getToken: () => Promise.resolve('tok'),
+        format: 'v2',
+        persist: false,
+      })
+      await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+      const ws = FakeWebSocket.instances[0]
+      ws.open()
+      ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+      await tick()
+
+      const body = v3Frame(5, 2)
+      const env = encodeEnvelope({ replica: 5, envSeq: 2, epoch: 0, body })
+      ws.emit(frame(DISC_OPAQUE_ENVELOPE, env))
+      await tick()
+      expect(merged).toHaveLength(0)
+      expect(errSpy).toHaveBeenCalledWith('[sync-client] v2 doc received an opaque_envelope_v0 frame')
+    } finally {
+      errSpy.mockRestore()
+    }
+  })
+
   it('replays pending inner frames in fresh envelopes after reconnect', async () => {
     const body = v3Frame(4, 9)
     vi.mocked(pendingFor).mockResolvedValue([{ id: '4:9', payload: body, ts: 1 }])

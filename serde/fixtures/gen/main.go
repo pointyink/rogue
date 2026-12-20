@@ -124,8 +124,8 @@ func writeOpaqueEnvelopeV0Positive() {
 		largeBody[i] = byte(i % 251)
 	}
 	cases := []struct {
-		name string
-		body []byte
+		name    string
+		payload []byte
 	}{
 		{"empty_body", []byte{}},
 		{"small_body", []byte{1, 2, 3, 255}},
@@ -134,13 +134,9 @@ func writeOpaqueEnvelopeV0Positive() {
 		{"large_payload", largeBody},
 	}
 	for _, c := range cases {
-		payload := buildR3E1Envelope(5, 9, 3, c.body)
-		if c.name == "empty_body" || c.name == "small_body" || c.name == "binary_payload" || c.name == "large_payload" {
-			payload = c.body
-		}
-		writePositive("opaque_envelope_v0", c.name, payload, opaqueEnvelopeValue{
+		writePositive("opaque_envelope_v0", c.name, c.payload, opaqueEnvelopeValue{
 			Type:       "opaque_envelope_v0",
-			PayloadHex: hex.EncodeToString(payload),
+			PayloadHex: hex.EncodeToString(c.payload),
 		})
 	}
 }
