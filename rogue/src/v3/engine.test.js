@@ -45,6 +45,29 @@ describe('v3 engine (shell surface)', () => {
     }
   })
 
+  test('replaying own-replica history advances the mint clock (reload/tab safety)', async () => {
+    // A fresh engine resumes a persisted replica id and replays the doc's ops
+    // as incoming events. Its next local edit must not reuse an applied seq.
+    const a = await replicaOf(1)
+    const b = await replicaOf(1)
+    try {
+      const f1 = /** @type {Uint8Array} */ (insert(a, 0, 'hello'))
+      expect(b.merge(f1)).toBe(1)
+      expect(b.render()).toBe('hello')
+
+      const f2 = /** @type {Uint8Array} */ (insert(b, 5, ' world'))
+      expect(f2).toBeInstanceOf(Uint8Array)
+      expect(b.payloadGid(f2).seq).toBe(6)
+      expect(b.render()).toBe('hello world')
+
+      expect(a.merge(f2)).toBe(1)
+      expect(a.render()).toBe('hello world')
+    } finally {
+      a.deinit()
+      b.deinit()
+    }
+  })
+
   test('multiple ops in one batch stay one unit and use pre-edit positions', async () => {
     const a = await replicaOf(1)
     try {

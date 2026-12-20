@@ -12,3 +12,4 @@ pub const multi_op_v0 = @import("multi_op_v0.zig");
 pub const ack_v0 = @import("ack_v0.zig");
 pub const content_address_v0 = @import("content_address_v0.zig");
 pub const json_envelope_v0 = @import("json_envelope_v0.zig");
+pub const opaque_envelope_v0 = @import("opaque_envelope_v0.zig");

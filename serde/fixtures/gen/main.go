@@ -56,6 +56,7 @@ func main() {
 	writeAckV0Positive()
 	writeAckV0Negative()
 	writeJsonEnvelopeV0Positive()
+	writeOpaqueEnvelopeV0Positive()
 
 	fmt.Println("ok")
 }
@@ -91,6 +92,51 @@ func writeJsonEnvelopeV0Positive() {
 		writePositive("json_envelope_v0", c.name, payload, jsonEnvelopeValue{
 			Type:       "json_envelope_v0",
 			PayloadHex: hex.EncodeToString(payload),
+		})
+	}
+}
+
+// ---- opaque_envelope_v0 ----
+//
+// Pass-through wrapper for a v3 sync envelope. Fixtures lock the wire shape
+// (disc 7, payload verbatim) and the transport-level opaque bytes.
+
+type opaqueEnvelopeValue struct {
+	Type       string `json:"type"`
+	PayloadHex string `json:"payload_hex"`
+}
+
+func buildR3E1Envelope(replica uint16, envSeq uint32, epoch uint64, body []byte) []byte {
+	out := make([]byte, 32+len(body))
+	copy(out[0:4], "R3E1")
+	binary.LittleEndian.PutUint16(out[4:6], replica)
+	binary.LittleEndian.PutUint16(out[6:8], 0) // flags: batch addressing
+	binary.LittleEndian.PutUint32(out[8:12], envSeq)
+	binary.LittleEndian.PutUint32(out[12:16], uint32(len(body)))
+	binary.LittleEndian.PutUint64(out[24:32], epoch)
+	copy(out[32:], body)
+	return out
+}
+
+func writeOpaqueEnvelopeV0Positive() {
+	largeBody := make([]byte, 1024)
+	for i := range largeBody {
+		largeBody[i] = byte(i % 251)
+	}
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{"empty_body", []byte{}},
+		{"small_body", []byte{1, 2, 3, 255}},
+		{"r3e1_sample", buildR3E1Envelope(5, 9, 3, []byte("opaque-v3-body"))},
+		{"binary_payload", []byte{0x00, 0x52, 0x33, 0x45, 0x31, 0xff, 0x80, 0x7f}},
+		{"large_payload", largeBody},
+	}
+	for _, c := range cases {
+		writePositive("opaque_envelope_v0", c.name, c.payload, opaqueEnvelopeValue{
+			Type:       "opaque_envelope_v0",
+			PayloadHex: hex.EncodeToString(c.payload),
 		})
 	}
 }

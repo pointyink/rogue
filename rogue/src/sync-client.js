@@ -8,9 +8,10 @@
 //   - Replay on every open — resends anything still unacked
 //
 // Wire format (all binary frames; see serde/discriminators.md):
-//   - Op (client↔server):   [disc=3 u16][len u32][multi_op_v0 bytes]
-//   - Ack (server→client):  [disc=4 u16][len u32][ack_v0 bytes]
-//   - Sync-done marker:     [disc=5 u16][len u32][json {"type":"sync_done"}]
+//   - Op v2 (client↔server):  [disc=3 u16][len u32][multi_op_v0 bytes]
+//   - Op v3 (client↔server):  [disc=7 u16][len u32][opaque_envelope_v0 bytes]
+//   - Ack (server→client):    [disc=4 u16][len u32][ack_v0 bytes]
+//   - Sync-done marker:       [disc=5 u16][len u32][json {"type":"sync_done"}]
 //
 // Consumer wires `mergeOp` to a rogue node's `mergeOp`, and pipes the node's
 // `onCommit` into `syncClient.send`. Status changes (`connecting`/`connected`/
@@ -31,10 +32,12 @@ import { appendSince } from './checkpoint.js'
 import { encodeEnvelope, decodeEnvelope, parseAddress } from './v3/envelope.js'
 import * as ackV0 from '@pointyink/serde/ack_v0'
 import * as nodeIdV0 from '@pointyink/serde/node_id_v0'
+import * as opaqueEnvelopeV0 from '@pointyink/serde/opaque_envelope_v0'
 
 const DISC_MULTI_OP = 3
 const DISC_ACK = 4
 const DISC_JSON_ENVELOPE = 5
+const DISC_OPAQUE_ENVELOPE = opaqueEnvelopeV0.DISC
 
 const FRAME_HEADER_BYTES = 2 + 4 // u16 disc + u32 len for variable types
 
@@ -513,7 +516,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     const innerId = groupIdOf(payload)
     if (innerId) addrToInner.set(`${replicaId}:${envSeq}`, innerId)
     const envelope = encodeEnvelope({ replica: /** @type {number} */ (replicaId), envSeq, epoch: serverEpoch, body: payload })
-    ws.send(/** @type {BufferSource} */ (frameVariable(DISC_MULTI_OP, envelope)))
+    ws.send(/** @type {BufferSource} */ (frameVariable(DISC_OPAQUE_ENVELOPE, envelope)))
   }
 
   /**
@@ -554,27 +557,45 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     const disc = view.getUint16(0, true)
     switch (disc) {
       case DISC_MULTI_OP: {
+        if (isV3) {
+          console.error('[sync-client] v3 doc received a v2 multi_op_v0 frame')
+          return
+        }
         if (buf.byteLength < FRAME_HEADER_BYTES) return
         const len = view.getUint32(2, true)
         if (buf.byteLength < FRAME_HEADER_BYTES + len) return
         const payload = new Uint8Array(buf, FRAME_HEADER_BYTES, len)
         try {
-          if (isV3) {
-            const env = decodeEnvelope(payload)
-            if (!env) {
-              console.error('[sync-client] bad v3 envelope')
-              return
-            }
-            if (env.epoch !== serverEpoch) {
-              console.error('[sync-client] stale v3 envelope epoch', { got: env.epoch, want: serverEpoch })
-              return
-            }
-            const rep = String(env.replica)
-            if (env.envSeq > (envSeen[rep] ?? 0)) envSeen[rep] = env.envSeq
-            mergeOpTracked(env.body, { envReplica: env.replica, envSeq: env.envSeq, wireBytes: payload.byteLength })
-          } else {
-            mergeOpTracked(payload)
+          mergeOpTracked(payload)
+        } catch (err) {
+          // A bad/out-of-order op: skip it — the cache row was not written, so
+          // it's re-fetched on the next sync.
+          console.error('[sync-client] merge failed:', err)
+        }
+        return
+      }
+      case DISC_OPAQUE_ENVELOPE: {
+        if (!isV3) {
+          console.error('[sync-client] v2 doc received an opaque_envelope_v0 frame')
+          return
+        }
+        if (buf.byteLength < FRAME_HEADER_BYTES) return
+        const len = view.getUint32(2, true)
+        if (buf.byteLength < FRAME_HEADER_BYTES + len) return
+        const payload = new Uint8Array(buf, FRAME_HEADER_BYTES, len)
+        try {
+          const env = decodeEnvelope(payload)
+          if (!env) {
+            console.error('[sync-client] bad v3 envelope')
+            return
           }
+          if (env.epoch !== serverEpoch) {
+            console.error('[sync-client] stale v3 envelope epoch', { got: env.epoch, want: serverEpoch })
+            return
+          }
+          const rep = String(env.replica)
+          if (env.envSeq > (envSeen[rep] ?? 0)) envSeen[rep] = env.envSeq
+          mergeOpTracked(env.body, { envReplica: env.replica, envSeq: env.envSeq, wireBytes: payload.byteLength })
         } catch (err) {
           // A bad/out-of-order op: skip it — the cache row was not written, so
           // it's re-fetched on the next sync.

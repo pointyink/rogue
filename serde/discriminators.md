@@ -27,6 +27,7 @@ inside `multi_op_v0`).
 |  4    | ack_v0      | variable    | server → client durability ack (1+ group ids)    |
 |  5    | json_envelope_v0 | variable | thin wrapper carrying a JSON payload          |
 |  6    | insert_bytes_v0 | variable | byte-native CRDT insert op (raw u8 content)    |
+|  7    | opaque_envelope_v0 | variable | v3+ opaque sync envelope (clear routing header + opaque body) |
 
 ## Framing
 
