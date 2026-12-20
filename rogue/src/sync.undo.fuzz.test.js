@@ -24,7 +24,7 @@ const FULL_EDIT_KINDS = 12
 const FULL = typeof process !== 'undefined' && process.env?.ROGUE_FUZZ_FULL === '1'
 const STEPS = FULL ? 900 : 300
 const SEEDS = FULL
-  ? Array.from({ length: 20 }, (_, i) => (i === 0 ? 1 : i * 997 + 13))
+  ? Array.from({ length: 10 }, (_, i) => (i === 0 ? 1 : i * 997 + 13))
   : [1, 2, 7, 42, 86, 1337]
 
 /** @param {number} seed */

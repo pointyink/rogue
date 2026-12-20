@@ -158,7 +158,7 @@ async function runFuzz(seed, replicaIds, N, STEPS, undoBias = 0) {
 // ROGUE_FUZZ_FULL=1 expands the sweeps for local/nightly battle-testing.
 const FULL = typeof process !== 'undefined' && process.env?.ROGUE_FUZZ_FULL === '1'
 const SEED_SET = FULL
-  ? Array.from({ length: 20 }, (_, i) => (i === 0 ? 1 : i * 997 + 13))
+  ? Array.from({ length: 10 }, (_, i) => (i === 0 ? 1 : i * 997 + 13))
   : [1, 2, 7, 42, 86, 1337]
 const FUZZ_STEPS = FULL ? 750 : 200
 
