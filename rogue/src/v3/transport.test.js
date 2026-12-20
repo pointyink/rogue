@@ -54,6 +54,7 @@ class FakeWebSocket {
 const DISC_MULTI_OP = 3
 const DISC_ACK = 4
 const DISC_JSON = 5
+const DISC_OPAQUE_ENVELOPE = 7
 
 /** @param {number} disc @param {Uint8Array} payload */
 function frame(disc, payload) {
@@ -118,7 +119,7 @@ describe('v3 sync-client transport', () => {
     await tick()
     expect(ws.sent).toHaveLength(1)
     const sentView = new DataView(ws.sent[0].buffer, ws.sent[0].byteOffset, ws.sent[0].byteLength)
-    expect(sentView.getUint16(0, true)).toBe(DISC_MULTI_OP)
+    expect(sentView.getUint16(0, true)).toBe(DISC_OPAQUE_ENVELOPE)
     const len = sentView.getUint32(2, true)
     const env = decodeEnvelope(ws.sent[0].subarray(6, 6 + len))
     expect(env).toEqual({ replica: 4, envSeq: 3, epoch: 2, body })
@@ -129,6 +130,38 @@ describe('v3 sync-client transport', () => {
     await tick()
     expect(ackMany).toHaveBeenCalledWith('doc-1', ['4:7'])
     expect(markAcked).toHaveBeenCalledWith('doc-1', [{ replica: 4, seq: 7 }])
+  })
+
+  it('rejects a v2 multi_op_v0 frame on a v3 doc', async () => {
+    /** @type {Uint8Array[]} */
+    const merged = []
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      createSyncClient({
+        wsUrl: 'wss://sync.example.com/ws/doc-1',
+        docId: 'doc-1',
+        mergeOp: (p) => { merged.push(p) },
+        getToken: () => Promise.resolve('tok'),
+        format: 'v3',
+        replicaId: 4,
+        persist: false,
+      })
+      await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+      const ws = FakeWebSocket.instances[0]
+      ws.open()
+      ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', epoch: 0, replicas: {} })))
+      ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+      await tick()
+
+      const body = v3Frame(5, 2)
+      const env = encodeEnvelope({ replica: 5, envSeq: 2, epoch: 0, body })
+      ws.emit(frame(DISC_MULTI_OP, env))
+      await tick()
+      expect(merged).toHaveLength(0)
+      expect(errSpy).toHaveBeenCalledWith('[sync-client] v3 doc received a v2 multi_op_v0 frame')
+    } finally {
+      errSpy.mockRestore()
+    }
   })
 
   it('unwraps incoming envelopes, caches frames, and uses env floors in since', async () => {
@@ -156,7 +189,7 @@ describe('v3 sync-client transport', () => {
 
     const body = v3Frame(5, 2)
     const env = encodeEnvelope({ replica: 5, envSeq: 2, epoch: 0, body })
-    ws.emit(frame(DISC_MULTI_OP, env))
+    ws.emit(frame(DISC_OPAQUE_ENVELOPE, env))
     await tick()
     expect(merged.map((b) => Array.from(b))).toContainEqual(Array.from(body))
     expect(cacheOp).toHaveBeenCalledWith('doc-1', expect.any(Uint8Array), expect.objectContaining({

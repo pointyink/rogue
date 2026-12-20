@@ -14,6 +14,7 @@ const hide_v0 = @import("hide_v0.zig");
 const show_v0 = @import("show_v0.zig");
 const ack_v0 = @import("ack_v0.zig");
 const json_envelope_v0 = @import("json_envelope_v0.zig");
+const opaque_envelope_v0 = @import("opaque_envelope_v0.zig");
 
 const FixtureError = error{
     FixtureMismatch,
@@ -426,6 +427,29 @@ fn checkJsonEnvelopeV0Positive(allocator: std.mem.Allocator, dir: std.fs.Dir, na
     try bytesEqualReport(name, enc, bytes);
 }
 
+// ---- positive: opaque_envelope_v0 ----
+
+fn checkOpaqueEnvelopeV0Positive(allocator: std.mem.Allocator, dir: std.fs.Dir, name: []const u8) !void {
+    var case_dir = try dir.openDir(name, .{});
+    defer case_dir.close();
+
+    const bytes = try readFileAlloc(allocator, case_dir, "bytes.bin");
+    defer allocator.free(bytes);
+    const value_raw = try readFileAlloc(allocator, case_dir, "value.json");
+    defer allocator.free(value_raw);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, value_raw, .{});
+    defer parsed.deinit();
+    const want_hex = jsonGet(parsed.value, "payload_hex").string;
+    const want_payload = try hexDecode(allocator, want_hex);
+    defer allocator.free(want_payload);
+
+    const dec = opaque_envelope_v0.decode(bytes);
+    try bytesEqualReport(name, dec, want_payload);
+    const enc = opaque_envelope_v0.encode(want_payload);
+    try bytesEqualReport(name, enc, bytes);
+}
+
 // ---- positive: ack_v0 ----
 
 fn checkAckV0Positive(allocator: std.mem.Allocator, dir: std.fs.Dir, name: []const u8) !void {
@@ -747,5 +771,15 @@ test "positive fixtures: json_envelope_v0" {
         "serde/fixtures/positive/json_envelope_v0",
         @TypeOf(checkJsonEnvelopeV0Positive),
         checkJsonEnvelopeV0Positive,
+    );
+}
+
+test "positive fixtures: opaque_envelope_v0" {
+    const allocator = std.testing.allocator;
+    try walkDir(
+        allocator,
+        "serde/fixtures/positive/opaque_envelope_v0",
+        @TypeOf(checkOpaqueEnvelopeV0Positive),
+        checkOpaqueEnvelopeV0Positive,
     );
 }

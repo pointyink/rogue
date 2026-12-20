@@ -82,6 +82,11 @@ type fxJsonEnvelope struct {
 	PayloadHex string `json:"payload_hex"`
 }
 
+type fxOpaqueEnvelope struct {
+	Type       string `json:"type"`
+	PayloadHex string `json:"payload_hex"`
+}
+
 // ---- positive fixtures ----
 
 func TestPositiveFixtures(t *testing.T) {
@@ -290,6 +295,28 @@ func TestPositiveFixtures(t *testing.T) {
 				t.Fatalf("decode mismatch:\n got: %x\nwant: %x", dec, wantPayload)
 			}
 			enc := JsonEnvelopeV0Encode(wantPayload)
+			if !bytes.Equal(enc, b) {
+				t.Fatalf("encode mismatch:\n got: %x\nwant: %x", enc, b)
+			}
+		})
+	})
+
+	t.Run("opaque_envelope_v0", func(t *testing.T) {
+		walkPositive(t, "opaque_envelope_v0", func(t *testing.T, b []byte, raw []byte) {
+			var v fxOpaqueEnvelope
+			if err := json.Unmarshal(raw, &v); err != nil {
+				t.Fatalf("parse value.json: %v", err)
+			}
+			wantPayload, err := hex.DecodeString(v.PayloadHex)
+			if err != nil {
+				t.Fatalf("hex decode: %v", err)
+			}
+
+			dec := OpaqueEnvelopeV0Decode(b)
+			if !bytes.Equal(dec, wantPayload) {
+				t.Fatalf("decode mismatch:\n got: %x\nwant: %x", dec, wantPayload)
+			}
+			enc := OpaqueEnvelopeV0Encode(wantPayload)
 			if !bytes.Equal(enc, b) {
 				t.Fatalf("encode mismatch:\n got: %x\nwant: %x", enc, b)
 			}

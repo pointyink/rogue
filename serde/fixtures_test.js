@@ -20,6 +20,7 @@ import * as hideV0 from './hide_v0.js'
 import * as showV0 from './show_v0.js'
 import * as ackV0 from './ack_v0.js'
 import * as jsonEnvelopeV0 from './json_envelope_v0.js'
+import * as opaqueEnvelopeV0 from './opaque_envelope_v0.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const fixturesRoot = join(__dirname, 'fixtures')
@@ -225,6 +226,30 @@ function runPositiveJsonEnvelopeV0() {
         throw new Error(`decode mismatch:\n  got:  ${toHex(dec)}\n  want: ${toHex(wantPayload)}`)
       }
       const enc = jsonEnvelopeV0.encode(wantPayload)
+      if (!bytesEqual(enc, bytes)) {
+        throw new Error(`encode mismatch:\n  got:  ${toHex(enc)}\n  want: ${toHex(bytes)}`)
+      }
+    })
+  }
+}
+
+// ---- positive: opaque_envelope_v0 ----
+
+function runPositiveOpaqueEnvelopeV0() {
+  if (opaqueEnvelopeV0.DISC !== 7) throw new Error(`opaque_envelope_v0 DISC = ${opaqueEnvelopeV0.DISC}, want 7`)
+  const dir = join(fixturesRoot, 'positive', 'opaque_envelope_v0')
+  for (const name of listSubdirs(dir)) {
+    check(`positive/opaque_envelope_v0/${name}`, () => {
+      const caseDir = join(dir, name)
+      const bytes = new Uint8Array(readFileSync(join(caseDir, 'bytes.bin')))
+      const value = JSON.parse(readFileSync(join(caseDir, 'value.json'), 'utf8'))
+      const wantPayload = fromHex(value.payload_hex)
+
+      const dec = opaqueEnvelopeV0.decode(bytes)
+      if (!bytesEqual(dec, wantPayload)) {
+        throw new Error(`decode mismatch:\n  got:  ${toHex(dec)}\n  want: ${toHex(wantPayload)}`)
+      }
+      const enc = opaqueEnvelopeV0.encode(wantPayload)
       if (!bytesEqual(enc, bytes)) {
         throw new Error(`encode mismatch:\n  got:  ${toHex(enc)}\n  want: ${toHex(bytes)}`)
       }
@@ -483,6 +508,7 @@ runPositiveHideShow('hide_v0', hideV0)
 runPositiveHideShow('show_v0', showV0)
 runPositiveAckV0()
 runPositiveJsonEnvelopeV0()
+runPositiveOpaqueEnvelopeV0()
 runPositiveMultiOpV0()
 runNegativeInsertV0()
 runNegativeInsertBytesV0()

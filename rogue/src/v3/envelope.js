@@ -3,6 +3,7 @@
 // Rogue v3 outer envelope codec (mirrors pointy server/internal/hub/v3env.go).
 // This is the clear transport header; the body is opaque v3 frames (or future
 // encrypted bytes). The server keys storage/acks/since by (replica, envSeq).
+// On the wire it travels inside the opaque_envelope_v0 top-level frame (disc 7).
 
 export const HEADER_SIZE = 32
 export const MAGIC0 = 0x52 // R

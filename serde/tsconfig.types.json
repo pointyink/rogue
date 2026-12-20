@@ -21,6 +21,7 @@
     "multi_op_v0.js",
     "ack_v0.js",
     "content_address_v0.js",
-    "json_envelope_v0.js"
+    "json_envelope_v0.js",
+    "opaque_envelope_v0.js"
   ]
 }
