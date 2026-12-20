@@ -1122,14 +1122,28 @@ pub const Doc = struct {
         // skipped, only the missing suffix re-applied).
         if (self.isApplied(multi.id()) and self.isApplied(multi.ops[multi.ops.len - 1].id())) return 0;
         var applied: u32 = 0;
+        var next_seq = self.next_seq;
         for (multi.ops) |*op| {
             const did = self.applyOne(op) catch |err| {
                 const rolled = self.unapply(applied) catch 0;
                 std.debug.assert(rolled == applied);
                 return err;
             };
-            if (did) applied += 1;
+            if (!did) continue;
+            applied += 1;
+            // Replaying our own replica's prior ops (reload, cache, another
+            // tab) must advance the authoring clock past them. Otherwise the
+            // next local edit reuses an applied (replica, seq) and is silently
+            // dropped as redelivery.
+            if (op.id().replica == self.replica) {
+                const last: u64 = switch (op.*) {
+                    .insert => |o| @as(u64, op.id().seq) + o.text.len - 1,
+                    else => op.id().seq,
+                };
+                next_seq = @max(next_seq, @as(u32, @intCast(last + 1)));
+            }
         }
+        self.next_seq = next_seq;
         if (applied > 0) self.unit_ends.appendAssumeCapacity(@intCast(self.applied_log.items.len));
         return applied;
     }
@@ -1183,14 +1197,14 @@ pub const Doc = struct {
         try self.applied_log.ensureUnusedCapacity(self.allocator, 1);
         // Size the dense index for the whole op (a run occupies one seq per
         // char) before mutating, so recording cannot fail midway.
-        const op_slab = switch (op.*) {
-            .insert => |o| blk: {
-                const last = @as(u64, op_id.seq) + o.text.len - 1;
-                if (last > std.math.maxInt(u32)) return error.OutOfRange;
-                break :blk try self.ensureSeq(op_id.replica, @intCast(last));
-            },
-            .hide, .show => try self.ensureSeq(op_id.replica, op_id.seq),
+        const op_last_seq: u64 = switch (op.*) {
+            .insert => |o| @as(u64, op_id.seq) + o.text.len - 1,
+            .hide, .show => op_id.seq,
         };
+        // Our own authoring clock must stay representable as the seq *after*
+        // the op, since apply() advances next_seq past replayed own events.
+        if (op_id.replica == self.replica and op_last_seq >= std.math.maxInt(u32)) return error.OutOfRange;
+        const op_slab = try self.ensureSeq(op_id.replica, @intCast(op_last_seq));
         switch (op.*) {
             .insert => |o| {
                 const first_slot = self.len + 1;
@@ -3611,6 +3625,43 @@ test "op bounds name the region a payload changes" {
     const after = try doc.opVisBounds(&Op{ .hide = hide });
     try std.testing.expectEqual(@as(u32, 0), after.min);
     try std.testing.expectEqual(@as(u32, 1), after.max);
+}
+
+test "replaying own-replica ops advances next_seq (reload does not reuse an id)" {
+    // A fresh engine restores the persisted replica id and replays the doc's
+    // history. Its own past ops are applied as incoming events, so the mint
+    // clock must move past them or the next local edit collides with an
+    // already-applied id and is dropped as redelivery.
+    var fresh = try Doc.init(std.testing.allocator, 1, 64);
+    defer fresh.deinit();
+    const text = [_]u16{ 'h', 'i' };
+    const ins = InsertOp{
+        .id = .{ .replica = 1, .seq = 1 },
+        .rank = 1,
+        .anchor = null,
+        .text = &text,
+    };
+    try std.testing.expectEqual(@as(u32, 1), try fresh.apply(MultiOp.one(&Op{ .insert = ins })));
+    try expectRender(&fresh, "hi");
+    try std.testing.expectEqual(@as(u32, 3), fresh.next_seq);
+
+    var hide_targets: [1]Target = undefined;
+    var hide_batch: Doc.Batch = undefined;
+    fresh.beginBatch(&hide_batch);
+    const hidden = try fresh.hide(&hide_batch, 1, 1, &hide_targets);
+    const hide_payload = [_]Op{.{ .hide = hidden }};
+    fresh.abortBatch(&hide_batch);
+
+    // Replaying that own-replica hide into another fresh instance also moves
+    // next_seq past the vis op's single seq.
+    var replay = try Doc.init(std.testing.allocator, 1, 64);
+    defer replay.deinit();
+    try std.testing.expectEqual(@as(u32, 1), try replay.apply(MultiOp.one(&Op{ .insert = ins })));
+    try std.testing.expectEqual(@as(u32, 1), try replay.apply(MultiOp.init(&hide_payload)));
+    try std.testing.expectEqual(@as(u32, 4), replay.next_seq);
+    const next = try replay.localInsert(1, &[_]u16{'!'});
+    try std.testing.expectEqual(@as(u32, 4), next.id.seq);
+    try expectRender(&replay, "h!");
 }
 
 test "redelivery after a partial unapply re-applies the missing ops" {
