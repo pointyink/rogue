@@ -188,4 +188,33 @@ describe('v3 sync-client transport', () => {
     expect(env?.envSeq).toBe(1)
     expect(env?.body).toEqual(body)
   })
+
+  it('refuses to become ready or send when sync_done arrives without sync_state', async () => {
+    let ready = 0
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const client = createSyncClient({
+        wsUrl: 'wss://sync.example.com/ws/doc-1',
+        docId: 'doc-1',
+        mergeOp: () => {},
+        getToken: () => Promise.resolve('tok'),
+        format: 'v3',
+        replicaId: 4,
+        onReady: () => { ready++ },
+        persist: false,
+      })
+      await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+      const ws = FakeWebSocket.instances[0]
+      ws.open()
+      ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+      await tick()
+      expect(ready).toBe(0)
+      expect(errSpy).toHaveBeenCalled()
+      client.send(v3Frame(4, 7))
+      await tick()
+      expect(ws.sent).toHaveLength(0)
+    } finally {
+      errSpy.mockRestore()
+    }
+  })
 })

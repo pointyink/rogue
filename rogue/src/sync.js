@@ -1660,7 +1660,7 @@ export async function createRogueNode({
     onRejectOps?.([key]);
   }
 
-  /** Applied groups, sorted by (seq, replica) — the fold order. */
+  /** Applied groups, sorted by (seq, replica) for v2 / (rank, replica, seq) for v3 — the fold order. */
   let appliedGroups = /** @type {{ gid: Gid, payload: Uint8Array }[]} */ ([]);
 
   /** Total payload bytes in appliedGroups, maintained so stats() stays O(1). */

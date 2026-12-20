@@ -214,6 +214,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   const envSeen = {}
   /** @type {number | null} next outer seq for our own replica (null until sync_state) */
   let ownNextEnv = null
+  let sawSyncState = false
   let serverEpoch = 0
   /** @type {Map<string, string>} envelope address "rep:envSeq" -> inner group id */
   const addrToInner = new Map()
@@ -503,7 +504,11 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
       ws?.send(/** @type {BufferSource} */ (frameVariable(DISC_MULTI_OP, payload)))
       return
     }
-    if (!ws || ws.readyState !== 1 || ownNextEnv === null) return
+    if (!ws || ws.readyState !== 1) return
+    if (ownNextEnv === null) {
+      console.error('[sync-client] v3 send requires sync_state; op remains queued until next bootstrap')
+      return
+    }
     const envSeq = ownNextEnv++
     const innerId = groupIdOf(payload)
     if (innerId) addrToInner.set(`${replicaId}:${envSeq}`, innerId)
@@ -636,6 +641,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
               console.error('[sync-client] unsupported sync_state', msg.format, msg.addressing)
               return
             }
+            sawSyncState = true
             serverEpoch = typeof msg.epoch === 'number' ? msg.epoch : 0
             const own = msg.replicas?.[String(replicaId)]
             const next = own && typeof own.next === 'number' && own.next > 0 ? own.next : 1
@@ -676,6 +682,10 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
           return
         }
         if (msg?.type === 'sync_done') {
+          if (isV3 && !sawSyncState) {
+            console.error('[sync-client] v3 sync_done arrived without sync_state; refusing to become ready')
+            return
+          }
           if (!ready) {
             // A replay that merged everything has healed whatever was missing.
             if (!failedThisSync && incomplete.size > 0) {
@@ -769,6 +779,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     setStatus('connecting')
     ready = false
     failedThisSync = false
+    sawSyncState = false
 
     // Fetch a fresh token every connect, so an expired token is transparently
     // refreshed on reconnect (the server closes the socket once `exp` passes).
