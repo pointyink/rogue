@@ -155,10 +155,17 @@ async function runFuzz(seed, replicaIds, N, STEPS, undoBias = 0) {
   }
 }
 
+// ROGUE_FUZZ_FULL=1 expands the sweeps for local/nightly battle-testing.
+const FULL = typeof process !== 'undefined' && process.env?.ROGUE_FUZZ_FULL === '1'
+const SEED_SET = FULL
+  ? Array.from({ length: 10 }, (_, i) => (i === 0 ? 1 : i * 997 + 13))
+  : [1, 2, 7, 42, 86, 1337]
+const FUZZ_STEPS = FULL ? 750 : 200
+
 describe('sync fuzz: N replicas, rich edits, chaotic gossip', () => {
   const N = 3
-  const STEPS = 200
-  const SEEDS = [1, 2, 7, 42, 86, 1337]
+  const STEPS = FUZZ_STEPS
+  const SEEDS = SEED_SET
   const IDS = [1, 2, 3]
 
   for (const seed of SEEDS) {
@@ -173,8 +180,8 @@ describe('sync fuzz: N replicas, rich edits, chaotic gossip', () => {
 // merge tie-break depends on, and prove the fix isn't id-specific.
 describe('sync fuzz: replica-id assignment sweep', () => {
   const N = 3
-  const STEPS = 200
-  const SEEDS = [1, 42, 86, 1337]
+  const STEPS = FUZZ_STEPS
+  const SEEDS = FULL ? SEED_SET : [1, 42, 86, 1337]
   const ASSIGNMENTS = [[1, 2, 3], [3, 2, 1], [2, 1, 3], [100, 200, 300]]
 
   for (const ids of ASSIGNMENTS) {
@@ -191,9 +198,9 @@ describe('sync fuzz: replica-id assignment sweep', () => {
 // "undos are edits progressing the doc forward" property directly.
 describe('sync fuzz: undo converges across replicas', () => {
   const N = 3
-  const STEPS = 200
+  const STEPS = FUZZ_STEPS
   const UNDO_BIAS = 0.15
-  const SEEDS = [1, 2, 7, 42, 86, 1337]
+  const SEEDS = SEED_SET
   const IDS = [1, 2, 3]
 
   for (const seed of SEEDS) {

@@ -171,6 +171,10 @@ function assertConverged(editors) {
 
 // ---- tests ----------------------------------------------------------------
 
+// ROGUE_FUZZ_FULL=1 expands the sweeps for local/nightly battle-testing.
+const FULL = typeof process !== 'undefined' && process.env?.ROGUE_FUZZ_FULL === '1'
+const RANDOM_STEPS = FULL ? 1200 : 300
+
 describe('layer 1: multi-replica convergence via sync.js', () => {
   test('sanity: two replicas, one types, gossip converges', async () => {
     const rng = mulberry32(1)
@@ -217,7 +221,7 @@ describe('layer 1: multi-replica convergence via sync.js', () => {
 
   test('N=3 replicas, random type/undo with interleaved gossip', async () => {
     const N = 3
-    const STEPS = 300
+    const STEPS = RANDOM_STEPS
     const rng = mulberry32(0xc0ffee)
     const net = await setupReplicas(N)
 
@@ -250,7 +254,7 @@ describe('layer 1: multi-replica convergence via sync.js', () => {
   // permanent regression guard alongside the undo variant.
   test('N=3 replicas, random type-only with interleaved gossip (no undo)', async () => {
     const N = 3
-    const STEPS = 300
+    const STEPS = RANDOM_STEPS
     const rng = mulberry32(0xc0ffee)
     const net = await setupReplicas(N)
 

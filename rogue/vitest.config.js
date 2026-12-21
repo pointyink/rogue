@@ -5,6 +5,9 @@ import { readFileSync } from 'fs'
 export default defineConfig({
   test: {
     environment: 'jsdom',
+    // Full fuzz sweeps (ROGUE_FUZZ_FULL=1) run many more steps per case; give
+    // them room instead of tripping the 5s per-test default.
+    testTimeout: process.env.ROGUE_FUZZ_FULL === '1' ? 120_000 : 5_000,
   },
   plugins: [
     {
