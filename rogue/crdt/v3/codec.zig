@@ -280,8 +280,10 @@ pub const Cursor = struct {
                         break :blk .{ .replica = rep, .seq = seq };
                     },
                     anchor_first_dep => blk: {
-                        if (self.header.deps_len == 0) return error.BadShape;
-                        break :blk self.depsAt(0);
+                        // The op's own first dep: unit-level deps for op 0,
+                        // the previous op's id for later ops in the unit.
+                        if (deps_len == 0) return error.BadShape;
+                        break :blk self.op_deps[0];
                     },
                     anchor_prev_end => blk: {
                         if (self.op_index == 0) return error.BadShape;
@@ -815,6 +817,73 @@ test "codec rejects a misaligned base and bad unit shapes" {
     try std.testing.expectError(error.BadShape, encodeUnit(std.testing.allocator, &unchained));
 
     try std.testing.expectError(error.BadShape, encodeUnit(std.testing.allocator, &[_]doc_mod.Op{}));
+}
+
+test "codec resolves anchor-first-dep against the op's own deps in a multi-op unit" {
+    // Op 0 has an external dep; op 1's first dep is op 0's id, and its anchor
+    // is op 0's id too, so it encodes anchor mode 2. Decoding must resolve it
+    // to op 0's id, not the unit-level dep.
+    const dep = EventId{ .replica = 9, .seq = 4 };
+    var op0 = doc_mod.InsertOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 3,
+        .anchor = null,
+        .text = &[_]u16{'a'},
+    };
+    op0.deps[0] = dep;
+    op0.deps_len = 1;
+    var op1 = doc_mod.InsertOp{
+        .id = .{ .replica = 2, .seq = 2 },
+        .rank = 3,
+        .anchor = .{ .replica = 2, .seq = 1 },
+        .text = &[_]u16{'b'},
+    };
+    op1.deps[0] = .{ .replica = 2, .seq = 1 };
+    op1.deps_len = 1;
+    const ops = [_]doc_mod.Op{ .{ .insert = op0 }, .{ .insert = op1 } };
+    const bytes = try encodeUnit(std.testing.allocator, &ops);
+    defer std.testing.allocator.free(bytes);
+
+    var cur = try Cursor.init(bytes);
+    const v0 = try cur.next();
+    try std.testing.expect(v0.anchor == null);
+    try std.testing.expectEqual(@as(usize, 1), v0.deps.len);
+    try std.testing.expect(dep.eql(v0.deps[0]));
+    const v1 = try cur.next();
+    try std.testing.expect(v1.anchor != null);
+    try std.testing.expect(op1.anchor.?.eql(v1.anchor.?));
+    try std.testing.expect(v1.deps[0].eql(op0.id));
+    _ = try cur.finish();
+}
+
+test "codec resolves anchor-prev-end in a multi-op unit" {
+    // Op 1's anchor is the last id consumed by op 0 (seq 3 for a 2-char run),
+    // which is anchor mode 3.
+    var op0 = doc_mod.InsertOp{
+        .id = .{ .replica = 1, .seq = 2 },
+        .rank = 1,
+        .anchor = null,
+        .text = &[_]u16{ 'x', 'y' },
+    };
+    op0.deps_len = 0;
+    var op1 = doc_mod.InsertOp{
+        .id = .{ .replica = 1, .seq = 4 },
+        .rank = 1,
+        .anchor = .{ .replica = 1, .seq = 3 },
+        .text = &[_]u16{'z'},
+    };
+    op1.deps[0] = op0.id;
+    op1.deps_len = 1;
+    const ops = [_]doc_mod.Op{ .{ .insert = op0 }, .{ .insert = op1 } };
+    const bytes = try encodeUnit(std.testing.allocator, &ops);
+    defer std.testing.allocator.free(bytes);
+
+    var cur = try Cursor.init(bytes);
+    _ = try cur.next();
+    const v1 = try cur.next();
+    try std.testing.expect(op1.anchor.?.eql(v1.anchor.?));
+    try std.testing.expect(v1.deps[0].eql(op0.id));
+    _ = try cur.finish();
 }
 
 test "unitLen walks a concatenated payload" {
