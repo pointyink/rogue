@@ -874,7 +874,8 @@ test "codec resolves anchor-first-dep on op 0 and rejects it without deps" {
     _ = try cur.finish();
 
     // Mode 2 on op 0 with deps_len == 0 is malformed: there is no first dep.
-    var raw = [_]u8{0} ** 20;
+    // The cursor requires an even base, so the stack buffer must be aligned.
+    var raw: [20]u8 align(2) = [_]u8{0} ** 20;
     raw[off_magic] = magic;
     raw[off_version] = version;
     raw[off_replica] = 1;
