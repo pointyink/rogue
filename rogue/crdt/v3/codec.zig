@@ -856,6 +856,38 @@ test "codec resolves anchor-first-dep against the op's own deps in a multi-op un
     _ = try cur.finish();
 }
 
+test "codec resolves anchor-first-dep on op 0 and rejects it without deps" {
+    const dep = EventId{ .replica = 9, .seq = 4 };
+    var op = doc_mod.InsertOp{
+        .id = .{ .replica = 1, .seq = 2 },
+        .rank = 1,
+        .anchor = dep,
+        .text = &[_]u16{'a'},
+    };
+    op.deps[0] = dep;
+    op.deps_len = 1;
+    const bytes = try encodeOne(std.testing.allocator, .{ .insert = op });
+    defer std.testing.allocator.free(bytes);
+    var cur = try Cursor.init(bytes);
+    const v = try cur.next();
+    try std.testing.expect(v.anchor != null and dep.eql(v.anchor.?));
+    _ = try cur.finish();
+
+    // Mode 2 on op 0 with deps_len == 0 is malformed: there is no first dep.
+    var raw = [_]u8{0} ** 20;
+    raw[off_magic] = magic;
+    raw[off_version] = version;
+    raw[off_replica] = 1;
+    writeU32(&raw, off_start_seq, 2);
+    writeU32(&raw, off_rank, 1);
+    raw[off_op_count] = 1;
+    raw[off_op_count + 1] = anchor_first_dep << anchor_shift; // insert, mode 2
+    raw[off_op_count + 2] = 1; // text_len
+    raw[off_op_count + 4] = 'a';
+    var bad = try Cursor.init(&raw);
+    try std.testing.expectError(error.BadShape, bad.next());
+}
+
 test "codec resolves anchor-prev-end in a multi-op unit" {
     // Op 1's anchor is the last id consumed by op 0 (seq 3 for a 2-char run),
     // which is anchor mode 3.
