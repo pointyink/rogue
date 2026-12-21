@@ -11,6 +11,8 @@
 // For v3 it also times snapshot creation + restore (v2 has no snapshot API).
 
 import { performance } from 'node:perf_hooks'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { createV2Engine } from '../src/v2/engine.js'
 import { createEngine as createV3Engine } from '../src/v3/engine.js'
 
@@ -116,7 +118,11 @@ async function run(label, createEngine) {
     loadMsPerKOp: +(loadMs / (ops / 1000)).toFixed(2),
     renderMs: +renderMs.toFixed(1),
     editMs: +editMs.toFixed(2),
-    usedMB: +(usedBytes / 1048576).toFixed(1),
+    // NOTE: v2's usedBytes is arena capacity/high-water while v3's is live
+    // allocator bytes — do not compare these across formats. peakRssMB is the
+    // comparable whole-process figure (run each format in its own child).
+    engineUsedMB: +(usedBytes / 1048576).toFixed(1),
+    peakRssMB: +(process.resourceUsage().maxRSS / 1024).toFixed(1),
     snapshot,
   }
 }
@@ -132,14 +138,26 @@ for (const f of formats) {
 const results = []
 for (const f of formats) {
   console.error(`running ${f} with ${ops.toLocaleString()} ops...`)
-  results.push(await run(f, engines[f]))
+  if (formatArg === 'both') {
+    // Isolate each engine's peak RSS in its own process.
+    const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--ops', String(ops), '--format', f], {
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    })
+    if (child.status !== 0) {
+      console.error(child.stderr || child.stdout)
+      process.exit(child.status ?? 1)
+    }
+    results.push(JSON.parse(child.stdout))
+  } else {
+    results.push(await run(f, engines[f]))
+  }
 }
-console.log(JSON.stringify(results, null, 2))
+console.log(JSON.stringify(results.length === 1 ? results[0] : results, null, 2))
 if (results.length === 2) {
   const [v2, v3] = results
   const speedup = +(v2.loadMs / v3.loadMs).toFixed(2)
-  const lessMemory = +(v2.usedMB / v3.usedMB).toFixed(2)
   console.log(
-    `v3 vs v2 — load ${speedup}x faster (v2 ${v2.loadMs}ms -> v3 ${v3.loadMs}ms), memory ${lessMemory}x smaller (${v2.usedMB}MB -> ${v3.usedMB}MB)`,
+    `v3 vs v2 — load ${speedup}x faster (v2 ${v2.loadMs}ms -> v3 ${v3.loadMs}ms), peak RSS ${v2.peakRssMB}MB -> ${v3.peakRssMB}MB`,
   )
 }
