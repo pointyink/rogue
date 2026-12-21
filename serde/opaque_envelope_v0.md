@@ -20,20 +20,24 @@ discriminator are unchanged.
 ## Payload layout
 
 The payload is **opaque to this codec**. For the current v3 transport it is the
-32-byte `R3E1` clear envelope header plus the opaque body as defined by the
+12-byte `R3E2` clear envelope header plus the opaque body as defined by the
 sync transport:
 
 | offset | size | field     | notes                                         |
 |--------|------|-----------|-----------------------------------------------|
-|   0    | 4    | magic     | `"R3E1"`                                      |
+|   0    | 4    | magic     | `"R3E2"`                                      |
 |   4    | 2    | replica   | u16 LE, nonzero                               |
 |   6    | 2    | flags     | u16 LE, 0 = batch addressing                  |
 |   8    | 4    | env_seq   | u32 LE, dense per-replica, nonzero            |
-|  12    | 4    | body_len  | u32 LE                                        |
-|  16    | 4    | inner_len | u32 LE, 0 for batch addressing                |
-|  20    | 4    | reserved  | must be 0                                     |
-|  24    | 8    | epoch     | u64 LE                                        |
-|  32    | len  | body      | opaque bytes (v3 frames or encrypted body)    |
+|  12    | len  | body      | opaque bytes (v3 units or encrypted body)     |
+
+The body runs to the end of the payload (the outer frame already carries the
+length). The old `R3E1` header also carried `body_len`, `inner_len`, `reserved`
+and a per-envelope `epoch`; none of those earned their bytes: the length is
+framed, the reserved fields were always zero, and nothing bumps the document
+epoch today (a snapshot's causal version vector is the real fence). The epoch
+stays in `sync.docs`/`sync_state`/snapshot metadata for a future explicit
+generation boundary.
 
 That layout is parsed/encoded by the transport (`pointy`'s `v3env.go` and
 rogue's `src/v3/envelope.js`), not here. This codec only guarantees all

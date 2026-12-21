@@ -11,10 +11,10 @@
 //!     `memory.grow` detaches existing views);
 //!   * ids cross as packed u64 `(replica << 32) | seq`, 0 = none.
 //!
-//! `v3_apply` takes a *payload*: frames concatenated in serialized order,
+//! `v3_apply` takes a *payload*: units concatenated in serialized order,
 //! applied as one MultiOp, all-or-nothing. `v3_insert`/`v3_hide`/`v3_show`
 //! add a local op to the open batch (or, outside a batch, apply it immediately
-//! and write its encoded frame to `out_buf`).
+//! and write its encoded unit to `out_buf`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -252,54 +252,63 @@ export fn v3_total_len() u32 {
 
 // ── apply / unapply ────────────────────────────────────────────────────────
 
-/// Decode the concatenated frames in `in_buf[0..len]` into ops that borrow the
+/// Decode the units concatenated in `in_buf[0..len]` into ops that borrow the
 /// buffer (insert text) or the call arena (target lists).
 fn decodePayload(a: std.mem.Allocator, bytes: []const u8) ![]Op {
     var count: usize = 0;
-    var off: usize = 0;
-    while (off < bytes.len) {
-        off += try codec.frameLen(bytes[off..]);
-        count += 1;
+    {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            var cur = try codec.Cursor.init(bytes[off..]);
+            var i: u32 = 0;
+            while (i < cur.header.op_count) : (i += 1) {
+                _ = try cur.next();
+                count += 1;
+            }
+            off += try cur.finish();
+        }
     }
-    // A frame is at least its 64-byte header, so this is the most the buffer
-    // can hold. Anything larger is malformed, not "too many ops to chunk".
-    if (count == 0 or count > in_cap / 64) return error.TooManyOps;
+    // The smallest op record is ~4 bytes (1-char insert); anything larger is
+    // malformed, not "too many ops to chunk".
+    if (count == 0 or count > bytes.len / 4) return error.TooManyOps;
 
     const ops = try a.alloc(Op, count);
-    off = 0;
-    for (ops) |*slot| {
-        const frame_len = try codec.frameLen(bytes[off..]);
-        const view = try codec.decode(bytes[off .. off + frame_len]);
-        off += frame_len;
-
-        var deps: [doc_mod.MAX_DEPS]EventId = undefined;
-        for (0..view.depsLen()) |i| deps[i] = view.depsAt(i);
-
-        switch (view.kind) {
-            .insert => {
-                var op = doc_mod.InsertOp{
-                    .id = view.id,
-                    .rank = view.rank,
-                    .anchor = view.anchor,
-                    .text = view.text,
-                };
-                @memcpy(op.deps[0..view.depsLen()], deps[0..view.depsLen()]);
-                op.deps_len = @intCast(view.depsLen());
-                slot.* = .{ .insert = op };
-            },
-            .hide, .show => {
-                const targets = try a.alloc(Target, view.targetsCount());
-                for (targets, 0..) |*t, i| t.* = view.targetAt(i);
-                var op = doc_mod.VisOp{
-                    .id = view.id,
-                    .rank = view.rank,
-                    .targets = targets,
-                };
-                @memcpy(op.deps[0..view.depsLen()], deps[0..view.depsLen()]);
-                op.deps_len = @intCast(view.depsLen());
-                slot.* = if (view.kind == .hide) .{ .hide = op } else .{ .show = op };
-            },
+    var slot: usize = 0;
+    var off: usize = 0;
+    while (off < bytes.len) {
+        var cur = try codec.Cursor.init(bytes[off..]);
+        var i: u32 = 0;
+        while (i < cur.header.op_count) : (i += 1) {
+            const view = try cur.next();
+            if (view.deps.len > doc_mod.MAX_DEPS) return error.TooManyDeps;
+            switch (view.kind) {
+                .insert => {
+                    var op = doc_mod.InsertOp{
+                        .id = view.id,
+                        .rank = view.rank,
+                        .anchor = view.anchor,
+                        .text = view.text,
+                    };
+                    for (view.deps, 0..) |d, k| op.deps[k] = d;
+                    op.deps_len = @intCast(view.deps.len);
+                    ops[slot] = .{ .insert = op };
+                },
+                .hide, .show => {
+                    const targets = try a.alloc(Target, @intCast(view.targets_count));
+                    for (targets) |*t| t.* = try cur.nextTarget();
+                    var op = doc_mod.VisOp{
+                        .id = view.id,
+                        .rank = view.rank,
+                        .targets = targets,
+                    };
+                    for (view.deps, 0..) |d, k| op.deps[k] = d;
+                    op.deps_len = @intCast(view.deps.len);
+                    ops[slot] = if (view.kind == .hide) .{ .hide = op } else .{ .show = op };
+                },
+            }
+            slot += 1;
         }
+        off += try cur.finish();
     }
     return ops;
 }
@@ -338,26 +347,27 @@ export fn v3_commit_batch() i32 {
         return 0;
     }
 
-    // Encode before commit: commit consumes the batch.
+    // Encode before commit: commit consumes the batch. The whole batch is one
+    // unit — shared replica/rank/dense seqs are in the unit header once.
     _ = arena.reset(.retain_capacity);
-    var total: usize = 0;
-    for (batch.ops()) |op| {
-        const bytes = codec.encode(arena.allocator(), op) catch {
-            d.abortBatch(&batch);
-            return E_OOM;
+    const bytes = codec.encodeUnit(arena.allocator(), batch.ops()) catch |e| {
+        d.abortBatch(&batch);
+        return switch (e) {
+            error.OutOfMemory => E_OOM,
+            error.OutOfRange => E_OVERFLOW,
+            else => E_INVALID,
         };
-        if (total + bytes.len > out_cap) {
-            d.abortBatch(&batch);
-            return E_OVERFLOW;
-        }
-        @memcpy(out_buf[total..][0..bytes.len], bytes);
-        total += bytes.len;
+    };
+    if (bytes.len > out_cap) {
+        d.abortBatch(&batch);
+        return E_OVERFLOW;
     }
+    @memcpy(out_buf[0..bytes.len], bytes);
 
     // batchCommit rolls back and aborts on failure, and commits + aborts on success.
     _ = d.commitBatch(&batch) catch |e| return status(e);
-    out_len = @intCast(total);
-    return @intCast(total);
+    out_len = @intCast(bytes.len);
+    return @intCast(bytes.len);
 }
 
 /// Apply one payload (frames concatenated in serialized order) as one unit.
@@ -448,16 +458,16 @@ export fn v3_cursor() u64 {
 
 fn emitStep(step: *Doc.Step) i32 {
     _ = arena.reset(.retain_capacity);
-    var total: usize = 0;
-    for (step.ops) |op| {
-        const bytes = codec.encode(arena.allocator(), op) catch return E_OOM;
-        if (total + bytes.len > out_cap) return E_OVERFLOW;
-        @memcpy(out_buf[total..][0..bytes.len], bytes);
-        total += bytes.len;
-    }
-    out_len = @intCast(total);
+    const bytes = codec.encodeUnit(arena.allocator(), step.ops) catch |e| return switch (e) {
+        error.OutOfMemory => E_OOM,
+        error.OutOfRange => E_OVERFLOW,
+        else => E_INVALID,
+    };
+    if (bytes.len > out_cap) return E_OVERFLOW;
+    @memcpy(out_buf[0..bytes.len], bytes);
+    out_len = @intCast(bytes.len);
     last_cursor = if (step.cursor) |c| packId(c) else 0;
-    return @intCast(total);
+    return @intCast(bytes.len);
 }
 
 /// Undo the newest op of this replica below `cursor` (0 = from the top), as a
@@ -506,7 +516,11 @@ export fn v3_redo(cursor: u64) i32 {
 /// it (a hide's target list), so this must not reset it — doing so let the
 /// encoder allocate over the targets it was about to read.
 fn emit(op: Op) i32 {
-    const bytes = codec.encode(arena.allocator(), op) catch return E_OOM;
+    const bytes = codec.encodeOne(arena.allocator(), op) catch |e| return switch (e) {
+        error.OutOfMemory => E_OOM,
+        error.OutOfRange => E_OVERFLOW,
+        else => E_INVALID,
+    };
     if (bytes.len > out_cap) return E_OVERFLOW;
     @memcpy(out_buf[0..bytes.len], bytes);
     out_len = @intCast(bytes.len);
@@ -870,7 +884,7 @@ test "abi: a payload with a missing dep applies nothing" {
     // Encode with a local arena: the module's arena is reset by v3_init.
     var local = std.heap.ArenaAllocator.init(testing.allocator);
     defer local.deinit();
-    const frame = try codec.encode(local.allocator(), .{ .insert = op });
+    const frame = try codec.encodeOne(local.allocator(), .{ .insert = op });
 
     try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
     defer v3_deinit();
@@ -891,8 +905,10 @@ test "abi: hide emits a frame and unapply refuses more than the log holds" {
     try testing.expectEqual(@as(u32, 2), v3_vis_len());
 
     // The hidden frame decodes as a hide op.
-    const view = try codec.decode(out_buf[0..@intCast(hide_len)]);
+    var cur = try codec.Cursor.init(out_buf[0..@intCast(hide_len)]);
+    const view = try cur.next();
     try testing.expectEqual(codec.Kind.hide, view.kind);
+    try testing.expectEqual(hide_len, @as(i32, @intCast(try cur.finish())));
 
     // Unapply exactly the hide, then the insert.
     try testing.expectEqual(@as(i32, 1), v3_unapply(1));
@@ -932,7 +948,7 @@ test "abi: show, ranged render, op bounds and the counters" {
     };
     hide.deps[0] = .{ .replica = 1, .seq = 1 };
     hide.deps_len = 1;
-    const hide_frame = try codec.encode(arena.allocator(), .{ .hide = hide });
+    const hide_frame = try codec.encodeOne(arena.allocator(), .{ .hide = hide });
     @memcpy(in_buf[0..hide_frame.len], hide_frame);
     try testing.expectEqual(@as(i32, 8), v3_op_bounds(@intCast(hide_frame.len)));
     // Bracketed by visible neighbours ("a" and "c"): 0..2.
@@ -941,7 +957,7 @@ test "abi: show, ranged render, op bounds and the counters" {
 
     // A crafted target length is rejected, not turned into a slot index.
     hide.targets = &[_]Target{.{ .id = .{ .replica = 1, .seq = 2 }, .len = 0xffffffff }};
-    const bad = try codec.encode(arena.allocator(), .{ .hide = hide });
+    const bad = try codec.encodeOne(arena.allocator(), .{ .hide = hide });
     @memcpy(in_buf[0..bad.len], bad);
     try testing.expectEqual(E_INVALID, v3_op_bounds(@intCast(bad.len)));
 
@@ -1075,8 +1091,8 @@ test "abi: out-of-order apply returns E_OUT_OF_ORDER and leaves the doc intact" 
 
     var local = std.heap.ArenaAllocator.init(testing.allocator);
     defer local.deinit();
-    const f1 = try codec.encode(local.allocator(), .{ .insert = op1 });
-    const f2 = try codec.encode(local.allocator(), .{ .insert = op2 });
+    const f1 = try codec.encodeOne(local.allocator(), .{ .insert = op1 });
+    const f2 = try codec.encodeOne(local.allocator(), .{ .insert = op2 });
 
     try testing.expectEqual(@as(i32, 0), v3_init(9, 64));
     defer v3_deinit();

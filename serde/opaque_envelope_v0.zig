@@ -1,7 +1,7 @@
 //! opaque_envelope_v0 — pass-through top-level frame for an opaque sync envelope.
 //! See opaque_envelope_v0.md. Disc 7 is distinct from v2's multi_op_v0 (disc 3);
 //! the transport parses the clear envelope metadata and treats the body as
-//! opaque (v3 frames or future ciphertext).
+//! opaque (v3 units or future ciphertext).
 
 const std = @import("std");
 
@@ -19,8 +19,8 @@ pub fn decode(buf: []const u8) []const u8 {
     return buf;
 }
 
-test "round-trip: r3e1 envelope bytes are opaque" {
-    const payload = [_]u8{ 'R', '3', 'E', '1', 1, 0, 0, 0, 9, 0, 0, 0 };
+test "round-trip: r3e2 envelope bytes are opaque" {
+    const payload = [_]u8{ 'R', '3', 'E', '2', 5, 0, 0, 0, 9, 0, 0, 0 };
     const enc = encode(&payload);
     const dec = decode(enc);
     try std.testing.expectEqualSlices(u8, &payload, enc);

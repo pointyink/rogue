@@ -106,15 +106,13 @@ type opaqueEnvelopeValue struct {
 	PayloadHex string `json:"payload_hex"`
 }
 
-func buildR3E1Envelope(replica uint16, envSeq uint32, epoch uint64, body []byte) []byte {
-	out := make([]byte, 32+len(body))
-	copy(out[0:4], "R3E1")
+func buildR3E2Envelope(replica uint16, envSeq uint32, body []byte) []byte {
+	out := make([]byte, 12+len(body))
+	copy(out[0:4], "R3E2")
 	binary.LittleEndian.PutUint16(out[4:6], replica)
 	binary.LittleEndian.PutUint16(out[6:8], 0) // flags: batch addressing
 	binary.LittleEndian.PutUint32(out[8:12], envSeq)
-	binary.LittleEndian.PutUint32(out[12:16], uint32(len(body)))
-	binary.LittleEndian.PutUint64(out[24:32], epoch)
-	copy(out[32:], body)
+	copy(out[12:], body)
 	return out
 }
 
@@ -129,7 +127,7 @@ func writeOpaqueEnvelopeV0Positive() {
 	}{
 		{"empty_body", []byte{}},
 		{"small_body", []byte{1, 2, 3, 255}},
-		{"r3e1_sample", buildR3E1Envelope(5, 9, 3, []byte("opaque-v3-body"))},
+		{"r3e2_sample", buildR3E2Envelope(5, 9, []byte("opaque-v3-body"))},
 		{"binary_payload", []byte{0x00, 0x52, 0x33, 0x45, 0x31, 0xff, 0x80, 0x7f}},
 		{"large_payload", largeBody},
 	}

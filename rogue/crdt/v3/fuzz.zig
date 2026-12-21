@@ -331,39 +331,46 @@ test "unapply(k) equals a fresh prefix replay (seed sweep)" {
     }
 }
 
-/// Rebuild an owned `Op` from a zero-copy `View`, so a decoded frame can be
-/// applied and compared like one produced locally.
-fn opFromView(aa: std.mem.Allocator, v: codec.View) !Op {
-    var deps: [doc_mod.MAX_DEPS]EventId = undefined;
-    const n = v.depsLen();
-    if (n > doc_mod.MAX_DEPS) return error.TooManyDeps;
-    for (0..n) |i| deps[i] = v.depsAt(i);
-
-    switch (v.kind) {
-        .insert => {
-            var op = doc_mod.InsertOp{
-                .id = v.id,
-                .rank = v.rank,
-                .anchor = v.anchor,
-                .text = try aa.dupe(u16, v.text),
-            };
-            @memcpy(op.deps[0..n], deps[0..n]);
-            op.deps_len = @intCast(n);
-            return .{ .insert = op };
-        },
-        .hide, .show => {
-            const targets = try aa.alloc(Target, v.targetsCount());
-            for (targets, 0..) |*t, i| t.* = v.targetAt(i);
-            var op = doc_mod.VisOp{ .id = v.id, .rank = v.rank, .targets = targets };
-            @memcpy(op.deps[0..n], deps[0..n]);
-            op.deps_len = @intCast(n);
-            return if (v.kind == .hide) .{ .hide = op } else .{ .show = op };
-        },
+/// Decode every unit in a payload into owned ops (text is duped too), so a
+/// decoded payload can be applied and compared like one produced locally.
+fn decodePayloadOwned(aa: std.mem.Allocator, bytes: []const u8) ![]Op {
+    var out = std.ArrayListUnmanaged(Op).empty;
+    var off: usize = 0;
+    while (off < bytes.len) {
+        var cur = try codec.Cursor.init(bytes[off..]);
+        var i: u32 = 0;
+        while (i < cur.header.op_count) : (i += 1) {
+            const v = try cur.next();
+            if (v.deps.len > doc_mod.MAX_DEPS) return error.TooManyDeps;
+            switch (v.kind) {
+                .insert => {
+                    var op = doc_mod.InsertOp{
+                        .id = v.id,
+                        .rank = v.rank,
+                        .anchor = v.anchor,
+                        .text = try aa.dupe(u16, v.text),
+                    };
+                    for (v.deps, 0..) |d, k| op.deps[k] = d;
+                    op.deps_len = @intCast(v.deps.len);
+                    try out.append(aa, .{ .insert = op });
+                },
+                .hide, .show => {
+                    const targets = try aa.alloc(Target, @intCast(v.targets_count));
+                    for (targets) |*t| t.* = try cur.nextTarget();
+                    var op = doc_mod.VisOp{ .id = v.id, .rank = v.rank, .targets = targets };
+                    for (v.deps, 0..) |d, k| op.deps[k] = d;
+                    op.deps_len = @intCast(v.deps.len);
+                    try out.append(aa, if (v.kind == .hide) .{ .hide = op } else .{ .show = op });
+                },
+            }
+        }
+        off += try cur.finish();
     }
+    return out.toOwnedSlice(aa);
 }
 
 /// Every op a replica authors goes through encode -> decode -> apply on a fresh
-/// replica. The decoded frame must carry the whole op (id, rank, deps, anchor,
+/// replica. The decoded unit must carry the whole op (id, rank, deps, anchor,
 /// text, targets): the end state has to match the author's byte for byte.
 fn codecRoundTrip(seed: u64, n_steps: usize) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -383,9 +390,10 @@ fn codecRoundTrip(seed: u64, n_steps: usize) !void {
 
     for (0..n_steps) |_| {
         const op = try randomLocalOp(aa, &author, &hidden, rand);
-        const bytes = try codec.encode(aa, op);
-        const view = try codec.decode(bytes);
-        _ = try remote.apply(MultiOp.one(&try opFromView(aa, view)));
+        const bytes = try codec.encodeOne(aa, op);
+        const ops = try decodePayloadOwned(aa, bytes);
+        try std.testing.expectEqual(@as(usize, 1), ops.len);
+        _ = try remote.apply(MultiOp.one(&ops[0]));
     }
 
     const a = try author.snapshotAlloc(aa);
@@ -403,10 +411,93 @@ test "codec: author/encode/decode/apply equals the author (seed sweep)" {
     }
 }
 
-// Corrupt a valid frame one byte at a time. `decode` must either reject it or
-// return a view whose slices stay inside the buffer — a panic, an OOB read or a
-// slice past `len` is the failure. This is the hostile-input path the server and
-// JS decoder will see.
+/// A whole batch (one unit: several inserts/hides/shows sharing rank and dense
+/// seqs) survives encode -> decode -> apply on a fresh replica.
+fn codecUnitFuzz(seed: u64, n_steps: usize) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+
+    var author = try Doc.init(std.testing.allocator, 1, @intCast(n_steps * 4 + 64));
+    defer author.deinit();
+    var remote = try Doc.init(std.testing.allocator, 9, @intCast(n_steps * 4 + 64));
+    defer remote.deinit();
+
+    var hidden = std.ArrayListUnmanaged(EventId).empty;
+    defer hidden.deinit(aa);
+
+    // Seed the doc so there is always something to hide/show.
+    const seed_op = try author.localInsert(0, &[_]u16{ 's', 'e', 'e', 'd' });
+    const seed_bytes = try codec.encodeOne(aa, .{ .insert = seed_op });
+    _ = try remote.apply(MultiOp.init(try decodePayloadOwned(aa, seed_bytes)));
+
+    var step: usize = 0;
+    while (step < n_steps) : (step += 1) {
+        const vis_len = author.visibleLength();
+        var batch: Doc.Batch = undefined;
+        author.beginBatch(&batch);
+        const n_ops = 1 + rand.uintLessThan(usize, 4);
+        var made: u32 = 0;
+        for (0..n_ops) |_| {
+            const choice = rand.uintLessThan(u8, 10);
+            if (choice < 6) {
+                const n = 1 + rand.uintLessThan(usize, 3);
+                // Arena-backed: the batch op borrows this until encodeUnit.
+                const text = try aa.alloc(u16, n);
+                for (text) |*c| c.* = 'a' + @as(u16, @intCast(rand.uintLessThan(u8, 26)));
+                const at = rand.uintLessThan(u32, vis_len + 1);
+                _ = author.insert(&batch, at, text) catch continue;
+                made += 1;
+            } else if (choice < 9 and vis_len > 0) {
+                const tbuf = try aa.alloc(Target, 4);
+                const max_len = @min(@as(u32, 3), vis_len);
+                const len = 1 + rand.uintLessThan(u32, max_len);
+                const at = rand.uintLessThan(u32, vis_len - len + 1);
+                const hide_op = author.hide(&batch, at, len, tbuf) catch continue;
+                for (hide_op.targets) |t| try hidden.append(aa, t.id);
+                made += 1;
+            } else if (hidden.items.len > 0) {
+                const hid = hidden.items[rand.uintLessThan(usize, hidden.items.len)];
+                const tbuf = try aa.alloc(Target, 1);
+                tbuf[0] = .{ .id = hid, .len = 1 };
+                _ = author.show(&batch, tbuf) catch continue;
+                made += 1;
+            }
+        }
+        if (made == 0) {
+            author.abortBatch(&batch);
+            continue;
+        }
+        const bytes = try codec.encodeUnit(aa, batch.ops());
+        const expected_ops = batch.ops().len;
+        _ = try author.commitBatch(&batch);
+        const ops = try decodePayloadOwned(aa, bytes);
+        try std.testing.expectEqual(expected_ops, ops.len);
+        _ = try remote.apply(MultiOp.init(ops));
+    }
+
+    const a = try author.snapshotAlloc(aa);
+    const b = try remote.snapshotAlloc(aa);
+    try expectSnapshotsEq(&a, &b);
+}
+
+test "codec: multi-op units round-trip and apply (seed sweep)" {
+    const full = fullSweep();
+    const seeds: u64 = if (full) 60 else 12;
+    const steps: usize = if (full) 80 else 25;
+    var seed: u64 = 1;
+    while (seed <= seeds) : (seed += 1) {
+        try codecUnitFuzz(seed, steps);
+    }
+}
+
+// Corrupt a valid unit one byte at a time. The decoder must either reject it or
+// return views whose slices stay inside the buffer — a panic, an OOB read or a
+// slice past `len` is the failure. This is the hostile-input path the server
+// and JS decoder will see.
 test "codec: corrupted frames never read out of bounds" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -419,7 +510,7 @@ test "codec: corrupted frames never read out of bounds" {
 
     var seed_prng = std.Random.DefaultPrng.init(7);
     const op = try randomLocalOp(aa, &doc, &hidden, seed_prng.random());
-    const bytes = try codec.encode(aa, op);
+    const bytes = try codec.encodeOne(aa, op);
     defer aa.free(bytes);
 
     var prng = std.Random.DefaultPrng.init(11);
@@ -433,17 +524,24 @@ test "codec: corrupted frames never read out of bounds" {
             copy[rand.uintLessThan(usize, copy.len)] = rand.int(u8);
         }
 
-        const view = codec.decode(copy) catch continue;
-        // Touch every slice the decoder hands back; bounds bugs show up here.
-        var i: usize = 0;
-        while (i < view.depsLen()) : (i += 1) _ = view.depsAt(i);
-        i = 0;
-        while (i < view.targetsCount()) : (i += 1) {
-            const t = view.targetAt(i);
-            try std.testing.expect(t.len > 0);
-        }
+        var cur = codec.Cursor.init(copy) catch continue;
         var sum: u32 = 0;
-        for (view.text) |c| sum +%= c;
+        var i: u32 = 0;
+        var valid = true;
+        while (i < cur.header.op_count and valid) : (i += 1) {
+            const view = cur.next() catch break;
+            for (view.deps) |d| sum +%= d.seq;
+            for (view.text) |c| sum +%= c;
+            var t: u32 = 0;
+            while (t < view.targets_count) : (t += 1) {
+                const target = cur.nextTarget() catch {
+                    valid = false;
+                    break;
+                };
+                try std.testing.expect(target.len > 0);
+                sum +%= target.len;
+            }
+        }
         std.mem.doNotOptimizeAway(sum);
     }
 }

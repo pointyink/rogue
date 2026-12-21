@@ -177,18 +177,22 @@ test "bench: v3 codec encode + decode (1M ops)" {
     defer arena.deinit();
     const a = arena.allocator();
 
+    var total_bytes: u64 = 0;
     var timer = try std.time.Timer.start();
     var i: u32 = 0;
     while (i < n) : (i += 1) {
         const op = try doc.localInsert(doc.visibleLength(), &[_]u16{'a'});
-        const bytes = try codec.encode(a, .{ .insert = op });
-        const view = try codec.decode(bytes);
+        const bytes = try codec.encodeOne(a, .{ .insert = op });
+        var cur = try codec.Cursor.init(bytes);
+        const view = try cur.next();
+        _ = try cur.finish();
         std.mem.doNotOptimizeAway(view.id.seq);
+        total_bytes += bytes.len;
         _ = arena.reset(.retain_capacity);
     }
     const ns = timer.read();
-    std.debug.print("v3 localInsert + encode + decode: {d}ms ({d} ns/op)\n", .{
-        ms(ns), ns / n,
+    std.debug.print("v3 localInsert + encode + decode: {d}ms ({d} ns/op, {d} B/op)\n", .{
+        ms(ns), ns / n, total_bytes / n,
     });
 }
 

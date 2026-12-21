@@ -25,6 +25,7 @@
 // impossible. See docs/plan-sync-model.md in the server repo.
 
 import * as nodeIdV0 from '@pointyink/serde/node_id_v0'
+import { unitGid } from './v3/frame.js'
 
 const DB_NAME = 'rogue-doc-cache'
 const DB_VERSION = 3
@@ -142,19 +143,12 @@ function openRejectedDB() {
 }
 
 /**
- * Read the first v3 frame's event id (R3 header offsets: replica u16 at 8, seq u32 at 10).
+ * Read the first v3 unit's event id and rank from its header.
  * @param {Uint8Array} payload
  * @returns {{ replica: number, seq: number, rank: number } | null}
  */
 function idOfV3(payload) {
-  if (payload.byteLength < 64) return null
-  if (payload[0] !== 0x52 || payload[1] !== 0x33 || payload[2] !== 1) return null
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
-  const replica = view.getUint16(8, true)
-  const seq = view.getUint32(10, true)
-  const rank = view.getUint32(14, true)
-  if (replica === 0 || seq === 0 || rank === 0) return null
-  return { replica, seq, rank }
+  return unitGid(payload)
 }
 
 /**

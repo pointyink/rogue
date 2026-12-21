@@ -68,14 +68,15 @@ function frame(disc, payload) {
 const json = (/** @type {unknown} */ obj) => new TextEncoder().encode(JSON.stringify(obj))
 /** @param {number} replica @param {number} seq @param {number} [rank] */
 function v3Frame(replica, seq, rank = 1) {
-  // Minimal R3 header enough for the transport's first-frame id parse.
-  const b = new Uint8Array(64)
-  b[0] = 0x52; b[1] = 0x33; b[2] = 1; b[3] = 0
+  // Minimal v2 unit header enough for the transport's first-op id parse:
+  // 14 fixed bytes + op_count varint = 1. Ops are opaque to the transport.
+  const b = new Uint8Array(15)
+  b[0] = 0x52; b[1] = 2; b[2] = 0; b[3] = 0
   const v = new DataView(b.buffer)
-  v.setUint16(8, replica, true)
-  v.setUint32(10, seq, true)
-  v.setUint32(14, rank, true)
-  v.setUint32(56, 64, true)
+  v.setUint16(4, replica, true)
+  v.setUint32(6, seq, true)
+  v.setUint32(10, rank, true)
+  b[14] = 1
   return b
 }
 const tick = () => new Promise((r) => setTimeout(r, 0))
@@ -122,7 +123,7 @@ describe('v3 sync-client transport', () => {
     expect(sentView.getUint16(0, true)).toBe(DISC_OPAQUE_ENVELOPE)
     const len = sentView.getUint32(2, true)
     const env = decodeEnvelope(ws.sent[0].subarray(6, 6 + len))
-    expect(env).toEqual({ replica: 4, envSeq: 3, epoch: 2, body })
+    expect(env).toEqual({ replica: 4, envSeq: 3, body })
     expect(enqueue).toHaveBeenCalledWith('doc-1', '4:7', body)
 
     // Server acks the envelope address; the pending queue drops by inner id.
@@ -154,7 +155,7 @@ describe('v3 sync-client transport', () => {
       await tick()
 
       const body = v3Frame(5, 2)
-      const env = encodeEnvelope({ replica: 5, envSeq: 2, epoch: 0, body })
+      const env = encodeEnvelope({ replica: 5, envSeq: 2, body })
       ws.emit(frame(DISC_MULTI_OP, env))
       await tick()
       expect(merged).toHaveLength(0)
@@ -188,7 +189,7 @@ describe('v3 sync-client transport', () => {
     await tick()
 
     const body = v3Frame(5, 2)
-    const env = encodeEnvelope({ replica: 5, envSeq: 2, epoch: 0, body })
+    const env = encodeEnvelope({ replica: 5, envSeq: 2, body })
     ws.emit(frame(DISC_OPAQUE_ENVELOPE, env))
     await tick()
     expect(merged.map((b) => Array.from(b))).toContainEqual(Array.from(body))
@@ -217,7 +218,7 @@ describe('v3 sync-client transport', () => {
       await tick()
 
       const body = v3Frame(5, 2)
-      const env = encodeEnvelope({ replica: 5, envSeq: 2, epoch: 0, body })
+      const env = encodeEnvelope({ replica: 5, envSeq: 2, body })
       ws.emit(frame(DISC_OPAQUE_ENVELOPE, env))
       await tick()
       expect(merged).toHaveLength(0)
