@@ -34,9 +34,9 @@ export function createEngine({ replica, capacity, onError }: {
         name: string;
     } | null;
     /**
-     * The shell's payload id: the first frame's id and rank, read from the
-     * fixed v3 header (replica u16 at byte 8, seq u32 at 10, rank u32 at 14).
-     * The rank is the serialized order key the shell sorts payloads by.
+     * The shell's payload id: the first op's id and the unit rank, read from
+     * the fixed unit header. The rank is the serialized order key the shell
+     * sorts payloads by. A malformed payload yields zeros; `merge` rejects it.
      * @param {Uint8Array} payload
      */
     payloadGid(payload: Uint8Array): {
@@ -118,7 +118,7 @@ export function createEngine({ replica, capacity, onError }: {
      */
     restore(bytes: Uint8Array): boolean;
     /**
-     * Load the restored snapshot's origin ops from concatenated op frames so
+     * Load the restored snapshot's origin ops from concatenated units so
      * `unapply` can cross the snapshot boundary. Returns the loaded event count,
      * or false on failure. @param {Uint8Array} payload
      * @returns {number | false}

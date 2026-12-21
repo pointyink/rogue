@@ -213,16 +213,17 @@ describe('rejected ops', () => {
 
 
 /**
- * Minimal v3 frame header for cache id/rank extraction.
+ * Minimal v3 unit header for cache id/rank extraction.
  * @param {number} replica @param {number} seq @param {number} rank
  */
 function v3Payload(replica, seq, rank) {
-  const b = new Uint8Array(64)
-  b[0] = 0x52; b[1] = 0x33; b[2] = 1
+  const b = new Uint8Array(15)
+  b[0] = 0x52; b[1] = 2; b[2] = 0; b[3] = 0
   const v = new DataView(b.buffer)
-  v.setUint16(8, replica, true)
-  v.setUint32(10, seq, true)
-  v.setUint32(14, rank, true)
+  v.setUint16(4, replica, true)
+  v.setUint32(6, seq, true)
+  v.setUint32(10, rank, true)
+  b[14] = 1
   return b
 }
 

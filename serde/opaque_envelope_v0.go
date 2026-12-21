@@ -1,7 +1,7 @@
 // opaque_envelope_v0 — pass-through top-level frame for an opaque sync envelope.
 // See opaque_envelope_v0.md. Disc 7 is distinct from v2's multi_op_v0 (disc 3);
 // the transport parses the clear envelope metadata and treats the body as
-// opaque (v3 frames or future ciphertext).
+// opaque (v3 units or future ciphertext).
 package serde
 
 const OpaqueEnvelopeV0Disc uint16 = 7

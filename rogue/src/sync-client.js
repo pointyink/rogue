@@ -30,6 +30,7 @@ import {
 } from './doc-cache.js'
 import { appendSince } from './checkpoint.js'
 import { encodeEnvelope, decodeEnvelope, parseAddress } from './v3/envelope.js'
+import { readUnitHeader } from './v3/frame.js'
 import * as ackV0 from '@pointyink/serde/ack_v0'
 import * as nodeIdV0 from '@pointyink/serde/node_id_v0'
 import * as opaqueEnvelopeV0 from '@pointyink/serde/opaque_envelope_v0'
@@ -77,13 +78,8 @@ function groupParts(payload) {
 
 /** @param {Uint8Array} payload @returns {{ replica: number, seq: number } | null} */
 function groupPartsV3(payload) {
-  if (payload.byteLength < 64) return null
-  if (payload[0] !== 0x52 || payload[1] !== 0x33 || payload[2] !== 1) return null
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
-  const replica = view.getUint16(8, true)
-  const seq = view.getUint32(10, true)
-  if (replica === 0 || seq === 0) return null
-  return { replica, seq }
+  const h = readUnitHeader(payload)
+  return h ? { replica: h.replica, seq: h.startSeq } : null
 }
 
 /** @param {string} url @param {string} format @returns {string} */
@@ -218,7 +214,6 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   /** @type {number | null} next outer seq for our own replica (null until sync_state) */
   let ownNextEnv = null
   let sawSyncState = false
-  let serverEpoch = 0
   /** @type {Map<string, string>} envelope address "rep:envSeq" -> inner group id */
   const addrToInner = new Map()
 
@@ -515,7 +510,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     const envSeq = ownNextEnv++
     const innerId = groupIdOf(payload)
     if (innerId) addrToInner.set(`${replicaId}:${envSeq}`, innerId)
-    const envelope = encodeEnvelope({ replica: /** @type {number} */ (replicaId), envSeq, epoch: serverEpoch, body: payload })
+    const envelope = encodeEnvelope({ replica: /** @type {number} */ (replicaId), envSeq, body: payload })
     ws.send(/** @type {BufferSource} */ (frameVariable(DISC_OPAQUE_ENVELOPE, envelope)))
   }
 
@@ -589,10 +584,6 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
             console.error('[sync-client] bad v3 envelope')
             return
           }
-          if (env.epoch !== serverEpoch) {
-            console.error('[sync-client] stale v3 envelope epoch', { got: env.epoch, want: serverEpoch })
-            return
-          }
           const rep = String(env.replica)
           if (env.envSeq > (envSeen[rep] ?? 0)) envSeen[rep] = env.envSeq
           mergeOpTracked(env.body, { envReplica: env.replica, envSeq: env.envSeq, wireBytes: payload.byteLength })
@@ -663,7 +654,6 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
               return
             }
             sawSyncState = true
-            serverEpoch = typeof msg.epoch === 'number' ? msg.epoch : 0
             const own = msg.replicas?.[String(replicaId)]
             const next = own && typeof own.next === 'number' && own.next > 0 ? own.next : 1
             ownNextEnv = next

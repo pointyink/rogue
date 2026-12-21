@@ -12,6 +12,7 @@
 
 import wasmBase64 from './rogue.wasm.js'
 import { CrdtErrorKind } from '../crdt_error.js'
+import { unitGid } from './frame.js'
 
 // Keep in sync with `E_*` in crdt/v3/wasm.zig.
 const E_MISSING_DEP = -2
@@ -306,7 +307,7 @@ export async function createEngine({ replica, capacity = 1 << 16, onError }) {
     },
 
     /**
-     * Load the restored snapshot's origin ops from concatenated op frames so
+     * Load the restored snapshot's origin ops from concatenated units so
      * `unapply` can cross the snapshot boundary. Returns the loaded event count,
      * or false on failure. @param {Uint8Array} payload
      * @returns {number | false}
@@ -426,18 +427,13 @@ export async function createEngine({ replica, capacity = 1 << 16, onError }) {
     },
 
     /**
-     * The shell's payload id: the first frame's id and rank, read from the
-     * fixed v3 header (replica u16 at byte 8, seq u32 at 10, rank u32 at 14).
-     * The rank is the serialized order key the shell sorts payloads by.
+     * The shell's payload id: the first op's id and the unit rank, read from
+     * the fixed unit header. The rank is the serialized order key the shell
+     * sorts payloads by. A malformed payload yields zeros; `merge` rejects it.
      * @param {Uint8Array} payload
      */
     payloadGid(payload) {
-      const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
-      return {
-        replica: v.getUint16(8, true),
-        seq: v.getUint32(10, true),
-        rank: v.getUint32(14, true),
-      }
+      return unitGid(payload) ?? { replica: 0, seq: 0, rank: 0 }
     },
     setDebugLogging() {
       // v3 has no debug log to gate.

@@ -1,12 +1,12 @@
 /**
- * @typedef {{ replica: number, envSeq: number, epoch?: number, body: Uint8Array }} EnvelopeInput
- * @typedef {{ replica: number, envSeq: number, epoch: number, body: Uint8Array }} Envelope
+ * @typedef {{ replica: number, envSeq: number, body: Uint8Array }} EnvelopeInput
+ * @typedef {{ replica: number, envSeq: number, body: Uint8Array }} Envelope
  */
 /**
  * @param {EnvelopeInput} env
  * @returns {Uint8Array}
  */
-export function encodeEnvelope({ replica, envSeq, epoch, body }: EnvelopeInput): Uint8Array;
+export function encodeEnvelope({ replica, envSeq, body }: EnvelopeInput): Uint8Array;
 /**
  * @param {Uint8Array} bytes
  * @returns {Envelope | null}
@@ -22,21 +22,19 @@ export function parseAddress(addr: string): {
     replica: number;
     seq: number;
 } | null;
-export const HEADER_SIZE: 32;
+export const HEADER_SIZE: 12;
 export const MAGIC0: 82;
 export const MAGIC1: 51;
 export const MAGIC2: 69;
-export const MAGIC3: 49;
+export const MAGIC3: 50;
 export const ADDRESSING_BATCH: "batch";
 export type EnvelopeInput = {
     replica: number;
     envSeq: number;
-    epoch?: number;
     body: Uint8Array;
 };
 export type Envelope = {
     replica: number;
     envSeq: number;
-    epoch: number;
     body: Uint8Array;
 };
