@@ -23,7 +23,7 @@ describe('v3 snapshot REST helpers', () => {
 
     expect(await listSnapshots(opts)).toEqual([meta])
     expect(await uploadSnapshot({ ...opts, floors: { '1': 7 }, bytes: new Uint8Array([1, 2, 3]) })).toEqual(meta)
-    expect(SNAPSHOT_FORMAT).toBe('R3S1')
+    expect(SNAPSHOT_FORMAT).toBe('R3S2')
     expect(await fetchSnapshot({ ...opts, snapId: 's1' })).toEqual(new Uint8Array([1, 2, 3]))
     await deleteSnapshot({ ...opts, snapId: 's1' })
 

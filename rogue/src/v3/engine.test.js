@@ -304,6 +304,47 @@ describe('v3 engine (shell surface)', () => {
     }
   })
 
+  test('skip() folds a rejected unit as a ghost: deps and ordering keep working', async () => {
+    const a = await replicaOf(1)
+    const b = await replicaOf(2)
+    const c = await replicaOf(3)
+    const d = await replicaOf(4)
+    try {
+      const fa = /** @type {Uint8Array} */ (insert(a, 0, 'a'))
+      expect(b.merge(fa)).toBe(1)
+      const fb = /** @type {Uint8Array} */ (insert(b, 1, 'b')) // deps on fa
+
+      // c applies fa, then skips fb: no content, but the event is in the fold.
+      expect(c.merge(fa)).toBe(1)
+      expect(c.skip(fb)).toBe(true)
+      expect(c.render()).toBe('a')
+      expect(c.skip(fb)).toBe(true) // redelivery is a no-op
+      expect(c.render()).toBe('a')
+
+      // d saw both and inserts a root 'x' whose deps include fb.
+      expect(d.merge(fa)).toBe(1)
+      expect(d.merge(fb)).toBe(1)
+      const fd = /** @type {Uint8Array} */ (insert(d, 0, 'x'))
+      // c folds fd normally: its dep is the skipped event.
+      expect(c.merge(fd)).toBe(1)
+      expect(c.render()).toBe('xa')
+
+      // A unit anchored to the rejected char folds as a ghost too, not an error.
+      const fc = /** @type {Uint8Array} */ (insert(d, 3, 'y')) // anchored to 'b' (d renders 'xab')
+      expect(c.merge(fc)).toBe(1)
+      expect(c.render()).toBe('xa')
+
+      // Unapplying the log unwinds the ghosts and the real content.
+      expect(c.unapply(4)).toBe(4)
+      expect(c.render()).toBe('')
+    } finally {
+      a.deinit()
+      b.deinit()
+      c.deinit()
+      d.deinit()
+    }
+  })
+
   test('snapshot and restore cross the old 1 MB input cap', async () => {
     const a = await replicaOf(1)
     const b = await replicaOf(2)

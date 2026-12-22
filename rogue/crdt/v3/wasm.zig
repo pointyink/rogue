@@ -470,6 +470,21 @@ export fn v3_apply(len: u32) i32 {
     return @intCast(applied);
 }
 
+/// Fold one payload (a rejected unit) as a bookkeeping-only ghost: its event
+/// ids/ranks stay in the fold so later units' deps and canonical order see it,
+/// but no content is applied and the document value is unchanged. Returns the
+/// number of events newly skipped (0 = already applied/skipped), or a negative
+/// status when the unit is out of order, lacks an applied dep, or is malformed.
+export fn v3_skip(len: u32) i32 {
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    if (len == 0 or len > in_cap) return E_INVALID;
+    _ = arena.reset(.retain_capacity);
+    const ops = decodePayload(arena.allocator(), in_buf[0..len]) catch return E_INVALID;
+    const skipped = d.skipUnit(MultiOp.init(ops)) catch |e| return status(e);
+    return @intCast(skipped);
+}
+
 /// Un-apply the last `n` events. Returns the number actually removed, or a
 /// negative status when the log does not hold that many (a partial unwind would
 /// desync the caller). A restored snapshot whose origin history has not been
@@ -1392,4 +1407,55 @@ test "abi: addrOf and renderAt are read-only historical views" {
     @memcpy(in_buf[0..3], "bad");
     try testing.expectEqual(E_INVALID, v3_render_at(3));
     try testing.expectEqual(E_INVALID, v3_render_at(0));
+}
+
+test "abi: v3_skip folds a rejected unit as a ghost and keeps later units applicable" {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 64));
+    defer v3_deinit();
+    writeText(&[_]u16{'a'});
+    const frame_a_len = v3_insert(0, 0, 2);
+    try testing.expect(frame_a_len > 0);
+    const frame_a = try a.dupe(u8, out_buf[0..@intCast(frame_a_len)]);
+    defer a.free(frame_a);
+
+    // A unit from replica 2 that depends on 'a'.
+    var rejected = doc_mod.InsertOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 2,
+        .anchor = null,
+        .text = &[_]u16{'z'},
+    };
+    rejected.deps[0] = .{ .replica = 1, .seq = 1 };
+    rejected.deps_len = 1;
+    var local = std.heap.ArenaAllocator.init(testing.allocator);
+    defer local.deinit();
+    const rej_frame = try codec.encodeOne(local.allocator(), .{ .insert = rejected });
+
+    @memcpy(in_buf[0..rej_frame.len], rej_frame);
+    try testing.expectEqual(@as(i32, 1), v3_skip(@intCast(rej_frame.len)));
+    // No content, same render; redelivery is a no-op.
+    try testing.expectEqual(@as(u32, 1), v3_vis_len());
+    try testing.expectEqual(@as(i32, 2), v3_render());
+    try testing.expectEqual(@as(i32, 0), v3_skip(@intCast(rej_frame.len)));
+
+    // A later unit depending on the skipped event applies.
+    var later = doc_mod.InsertOp{
+        .id = .{ .replica = 3, .seq = 1 },
+        .rank = 3,
+        .anchor = rejected.id,
+        .text = &[_]u16{'y'},
+    };
+    later.deps[0] = rejected.id;
+    later.deps_len = 1;
+    const child_frame = try codec.encodeOne(local.allocator(), .{ .insert = later });
+    @memcpy(in_buf[0..child_frame.len], child_frame);
+    // Anchored to the rejected (absent) char: folds as a ghost, no error.
+    try testing.expectEqual(@as(i32, 1), v3_apply(@intCast(child_frame.len)));
+    try testing.expectEqual(@as(u32, 1), v3_vis_len());
+
+    // Unapplying the log unwinds both ghosts (the skipped unit and the child
+    // folded transitively) and then the real insert.
+    try testing.expectEqual(@as(i32, 3), v3_unapply(3));
+    try testing.expectEqual(@as(u32, 0), v3_vis_len());
 }

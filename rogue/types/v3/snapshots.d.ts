@@ -14,7 +14,7 @@ export function deleteSnapshot(opts: SnapshotOpts & {
 }): Promise<void>;
 /** Snapshot body format (snapshot_codec magic). Uploaded in `engine_version`
  *  so clients only bootstrap from a snapshot they can decode. */
-export const SNAPSHOT_FORMAT: "R3S1";
+export const SNAPSHOT_FORMAT: "R3S2";
 export type SnapshotOpts = {
     wsUrl: string;
     docId: string;

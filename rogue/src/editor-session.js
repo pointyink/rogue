@@ -180,7 +180,9 @@ export async function createEditorSession({
   // *hang* (not reject) when another tab holds an older schema version, which
   // would otherwise keep the editor from ever being built. Falling back to no
   // seed costs one walk-back, never a blank page.
-  const seededRejects = docId ? await withTimeout(seededVerdicts(docId), 500, []) : []
+  // v3 verdicts are envelope-keyed and live in the sync client's skip list,
+  // not in the node's inner-gid skip set.
+  const seededRejects = docId && format !== 'v3' ? await withTimeout(seededVerdicts(docId), 500, []) : []
 
   /** @param {string} id @returns {Promise<string[]>} */
   /** Ops a previous session rejected, with the payloads needed to undo the skip
@@ -224,6 +226,12 @@ export async function createEditorSession({
     onRejectOps: (gids) => {
       if (!docId) return
       for (const gid of gids) {
+        if (format === 'v3') {
+          // v3 verdicts name the envelope the op arrived in; the sync client
+          // maps the inner id, remembers the address and reports it.
+          syncClient?.reject?.(gid)
+          continue
+        }
         addRejectedGid(docId, gid).catch((err) =>
           console.error('[editor-session] rejected op not remembered:', err),
         )
@@ -404,10 +412,15 @@ export async function createEditorSession({
       // durable envelope floors. v2 ignores both.
       snapshot: () => node.snapshot(),
       restoreSnapshot: (bytes) => node.restore(bytes),
+      // v3 rejection skip list: known-rejected envelopes fold as ghosts.
+      ...(format === 'v3' ? { skipOp: (payload) => node.skipOp(payload) } : {}),
       // Verdicts the server has already recorded, delivered before the op
       // stream: skip them here (the ops arrive below), keep them locally so the
       // next load starts from the same set, and let endLoad validate once.
       onRejections: (gids) => {
+        // v2 only: v3 verdicts arrive as `v3_rejections` (envelope addresses)
+        // and are handled inside the sync client.
+        if (format === 'v3') return
         node.skipRejected(gids)
         if (!docId) return
         for (const gid of gids) {
