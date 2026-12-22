@@ -14,6 +14,7 @@ import * as ackV0 from '@pointyink/serde/ack_v0'
 // Mock the IndexedDB-backed oplog so we don't need a real IndexedDB.
 vi.mock('./oplog.js', () => ({
   enqueue: vi.fn(() => Promise.resolve()),
+  setEnvSeq: vi.fn(() => Promise.resolve()),
   ackMany: vi.fn(() => Promise.resolve()),
   pendingFor: vi.fn(() => Promise.resolve([])),
   clearDoc: vi.fn(() => Promise.resolve()),

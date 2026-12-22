@@ -17,7 +17,7 @@
 // `onCommit` into `syncClient.send`. Status changes (`connecting`/`connected`/
 // `disconnected`) are reported via the optional `onStatus` callback.
 
-import { enqueue, ackMany, pendingFor, pendingCount as pendingCountOp, clearDoc as clearOplogDoc } from './oplog.js'
+import { enqueue, setEnvSeq, ackMany, pendingFor, pendingCount as pendingCountOp, clearDoc as clearOplogDoc } from './oplog.js'
 import {
   cacheOp,
   cachedRows,
@@ -218,6 +218,16 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   const envSeen = {}
   /** @type {number | null} next outer seq for our own replica (null until sync_state) */
   let ownNextEnv = null
+  /** Last durable outer seq for our own replica, from sync_state (0 until then). */
+  let ownFloorEnv = 0
+  /** Count of queued v3 ops not yet assigned an envelope seq. While any exist,
+   *  a new op must queue behind them (envelope order has to match the inner
+   *  canonical order or receivers reject the stream as OutOfOrder). */
+  let pendingUnsequenced = 0
+  /** Has the outbox been reconciled against sync_state in this session? Until
+   *  the first replay completes, the in-memory counters know nothing about the
+   *  rows a previous session left queued, so no send may take a seq yet. */
+  let outboxChecked = false
   let sawSyncState = false
   /** @type {Map<string, string>} envelope address "rep:envSeq" -> inner group id */
   const addrToInner = new Map()
@@ -590,18 +600,28 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
 
   /** Send an op payload over the WS as a framed binary message (v2 payload or
    *  v3 envelope around the inner payload).
-   *  @param {Uint8Array} payload */
-  function sendOpFrame(payload) {
+   *
+   *  For v3 the caller owns the outer envelope seq: a new local op takes the
+   *  next one from `ownNextEnv` and persists it with the outbox row before the
+   *  send, and a retry passes the row's stored seq back in — so a resend is
+   *  byte-identical and the server re-acks it instead of storing a second
+   *  envelope. Without `envSeq`, a new seq is minted here (v2 has none).
+   *  @param {Uint8Array} payload
+   *  @param {number} [envSeqArg] */
+  function sendOpFrame(payload, envSeqArg) {
     if (!isV3) {
       ws?.send(/** @type {BufferSource} */ (frameVariable(DISC_MULTI_OP, payload)))
       return
     }
     if (!ws || ws.readyState !== 1) return
-    if (ownNextEnv === null) {
-      console.error('[sync-client] v3 send requires sync_state; op remains queued until next bootstrap')
-      return
+    let envSeq = envSeqArg
+    if (envSeq === undefined) {
+      if (ownNextEnv === null) {
+        console.error('[sync-client] v3 send requires sync_state; op remains queued until next bootstrap')
+        return
+      }
+      envSeq = ownNextEnv++
     }
-    const envSeq = ownNextEnv++
     const innerId = groupIdOf(payload)
     if (innerId) addrToInner.set(`${replicaId}:${envSeq}`, innerId)
     const envelope = encodeEnvelope({ replica: /** @type {number} */ (replicaId), envSeq, body: payload })
@@ -619,9 +639,39 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    * `parent` ids that only exist in the sync history; applying before sync
    * would throw `UnknownParent`.
    */
-  async function replayPending() {
+  function replayPending() {
+    // Serialised with send(): both own the transport cursor (ownNextEnv,
+    // pendingUnsequenced), and an edit made while the outbox replays must
+    // queue *behind* the replay, not race it for a seq. The caller awaits the
+    // returned promise (sync_done holds readiness until the queue is flushed).
+    const run = opChain
+      .then(() => replayOutbox())
+      .catch((err) => console.error('[sync-client] replay failed:', err))
+    opChain = run.then(() => {})
+    return run
+  }
+
+  async function replayOutbox() {
     try {
       const items = await pendingFor(docId)
+      if (isV3) {
+        // Flush in envelope order: rows that already own a seq by seq, then
+        // the never-sent ones in inner canonical order (rank, replica, seq) —
+        // not `ts`, so two ops queued in the same millisecond still keep the
+        // canonical order receivers enforce. They take the next seqs.
+        /** @param {{ payload: Uint8Array }} it */
+        const innerKey = (it) => readUnitHeader(it.payload)
+        items.sort((a, b) => {
+          const as = typeof a.envSeq === 'number' ? a.envSeq : Infinity
+          const bs = typeof b.envSeq === 'number' ? b.envSeq : Infinity
+          if (as !== bs) return as - bs
+          const ah = innerKey(a)
+          const bh = innerKey(b)
+          if (!ah || !bh) return a.ts - b.ts
+          return ah.rank - bh.rank || ah.replica - bh.replica || ah.startSeq - bh.startSeq
+        })
+      }
+      let remainingUnsequenced = 0
       for (const it of items) {
         try {
           if (isV3) mergeAndAccount(it.payload, false)
@@ -629,7 +679,49 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         } catch (err) {
           console.error('[sync-client] local replay apply failed:', err)
         }
-        sendOpFrame(it.payload)
+        if (!isV3) {
+          sendOpFrame(it.payload)
+          continue
+        }
+        // v3: the outbox row owns its outer envelope seq.
+        const stored = typeof it.envSeq === 'number' ? it.envSeq : null
+        if (stored !== null && stored <= ownFloorEnv) {
+          // The server already has this envelope (its ack was lost, or this
+          // tab closed after sending): drop the outbox row and confirm the
+          // cache copy rather than sending it again.
+          await ackMany(docId, [it.id]).catch((err) =>
+            console.error('[sync-client] outbox drop failed:', err),
+          )
+          const p = parseAddress(it.id)
+          if (p) markAcked(docId, [{ replica: p.replica, seq: p.seq }]).catch((err) =>
+            console.error('[sync-client] ack mark failed:', err),
+          )
+          continue
+        }
+        if (ownNextEnv === null) {
+          // no sync_state yet; the row stays queued (and keeps newer sends
+          // queueing behind it until it has a seq)
+          if (stored === null) remainingUnsequenced++
+          continue
+        }
+        // The server's next is the only free seq: keep the stored one when it
+        // still lines up (byte-identical retry), re-anchor otherwise (the
+        // server never saw the old number, so nothing is skipped).
+        const envSeq = stored === ownNextEnv ? stored : ownNextEnv
+        if (envSeq !== stored) {
+          await setEnvSeq(docId, it.id, envSeq).catch((err) =>
+            console.error('[sync-client] outbox env_seq write failed:', err),
+          )
+        }
+        ownNextEnv = envSeq + 1
+        sendOpFrame(it.payload, envSeq)
+      }
+      // Rows we could not sequence yet (no sync_state) still block newer sends;
+      // everything else was assigned or dropped. Either way the outbox has now
+      // been seen, so new sends may take seqs again (when nothing is blocking).
+      if (isV3) {
+        pendingUnsequenced = ownNextEnv === null ? remainingUnsequenced : 0
+        outboxChecked = true
       }
     } catch (err) {
       console.error('[sync-client] replay failed:', err)
@@ -758,6 +850,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
             const own = msg.replicas?.[String(replicaId)]
             const next = own && typeof own.next === 'number' && own.next > 0 ? own.next : 1
             ownNextEnv = next
+            ownFloorEnv = own && typeof own.floor === 'number' && own.floor > 0 ? own.floor : 0
             onSyncState?.(msg)
           }
           return
@@ -923,6 +1016,12 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
 
     replaying = new Set(incomplete)
     ownNextEnv = null
+    ownFloorEnv = 0
+    // Do NOT zero pendingUnsequenced here: a reconnect still has the rows this
+    // session queued offline, and a fresh page has rows a previous session
+    // left queued that the in-memory counter never saw. The fast path stays
+    // closed (outboxChecked) until replayOutbox has reconciled the outbox.
+    outboxChecked = false
     addrToInner.clear()
     const baseUrl = withFormatParam(wsUrl, format)
     const url = isV3
@@ -986,8 +1085,37 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
             console.error('[sync-client] cache write failed:', err)
           }
         }
-        if (id) await enqueue(docId, id, payload)
-        sendOpFrame(payload)
+        if (isV3 && id && ownNextEnv !== null && ws && ws.readyState === 1 && pendingUnsequenced === 0 && outboxChecked) {
+          // Assign the envelope's outer seq here and persist it with the
+          // outbox row before the send: a retry after an ack loss re-sends the
+          // exact same envelope (the server re-acks it), and a crash between
+          // the write and the send leaves a row that resumes at this seq.
+          // The cursor only advances once the row is durable: a failed write
+          // must not consume a seq (a hole would make the server reject every
+          // later envelope as a gap). The op is already in the cache as own and
+          // is re-queued on the next bootstrap; blocking newer sends behind it
+          // keeps the recovered op's place in envelope order.
+          const envSeq = ownNextEnv
+          try {
+            await enqueue(docId, id, payload, { envSeq })
+          } catch (err) {
+            pendingUnsequenced++
+            throw err
+          }
+          ownNextEnv = envSeq + 1
+          sendOpFrame(payload, envSeq)
+        } else if (isV3 && id) {
+          // No socket/sync_state yet, the outbox has not been reconciled this
+          // session, or older ops are still waiting for their seq: queue behind
+          // them — envelope order must match inner order or receivers reject
+          // the stream as OutOfOrder. replayPending assigns and sends the whole
+          // queue in order at the next sync_done.
+          pendingUnsequenced++
+          await enqueue(docId, id, payload)
+        } else if (id) {
+          await enqueue(docId, id, payload)
+          sendOpFrame(payload)
+        }
       })
       .catch((err) => console.error('[sync-client] enqueue/send failed:', err))
   }

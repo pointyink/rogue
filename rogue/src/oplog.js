@@ -38,15 +38,49 @@ function openDB() {
  * Add an op to the pending queue. Called before the op is sent over the wire.
  * IndexedDB stores the Uint8Array via the structured-clone algorithm — no
  * encoding wrapper needed; survives reload as the original bytes.
+ *
+ * For v3 the row also carries the outer envelope `envSeq` once one has been
+ * assigned (see `setEnvSeq`): the transport cursor is the client's, so a retry
+ * re-sends the same envelope bytes and the server re-acks it instead of
+ * storing a second envelope.
  * @param {string} docId
  * @param {string} id      group NodeId "r:s"
  * @param {Uint8Array} payload multi_op_v0 binary as emitted by the CRDT
+ * @param {{ envSeq?: number }} [opts]
  */
-export async function enqueue(docId, id, payload) {
+export async function enqueue(docId, id, payload, opts) {
   const db = await openDB()
   await new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, 'readwrite')
-    tx.objectStore(STORE).put({ docId, id, payload, ts: Date.now() })
+    /** @type {Record<string, unknown>} */
+    const row = { docId, id, payload, ts: Date.now() }
+    if (opts && Number.isInteger(opts.envSeq)) row.envSeq = opts.envSeq
+    tx.objectStore(STORE).put(row)
+    tx.oncomplete = () => resolve(undefined)
+    tx.onerror = () => reject(tx.error)
+  })
+}
+
+/**
+ * Record the outer envelope seq assigned to a queued v3 op, keeping the row's
+ * place in the queue (`ts` untouched). No-op for an id that is no longer
+ * queued (it was acked meanwhile). Idempotent.
+ * @param {string} docId
+ * @param {string} id
+ * @param {number} envSeq
+ */
+export async function setEnvSeq(docId, id, envSeq) {
+  const db = await openDB()
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite')
+    const store = tx.objectStore(STORE)
+    const req = store.get([docId, id])
+    req.onsuccess = () => {
+      const row = req.result
+      if (!row) return
+      row.envSeq = envSeq
+      store.put(row)
+    }
     tx.oncomplete = () => resolve(undefined)
     tx.onerror = () => reject(tx.error)
   })
@@ -105,7 +139,7 @@ export async function pendingCount(docId) {
  * Uses a range query on the compound key prefix — `[]` upper bound sorts
  * above any primitive, so this matches every `[docId, *]` entry.
  * @param {string} docId
- * @returns {Promise<{id: string, payload: Uint8Array, ts: number}[]>}
+ * @returns {Promise<{id: string, payload: Uint8Array, ts: number, envSeq?: number}[]>}
  */
 export async function pendingFor(docId) {
   const db = await openDB()
