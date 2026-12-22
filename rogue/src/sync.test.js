@@ -1052,10 +1052,14 @@ describe('createRogueNode', () => {
       node.mergeOp(Q) // at-head (the loading-time drain is gated)
       node.mergeOp(R) // at-head
       node.endLoad()
-      // P is still parked after the load (endLoad does not drain).
-      expect(el.innerHTML).toBe('<p>q</p><p>r</p>')
-      node.mergeOp(S) // at-head; drains P below the head (P 200 < 600)
-      expect(el.innerHTML).toContain('<b>p</b>')
+      // endLoad drains the parked op below the head: P (seq 200) lands after
+      // Q's "q" and before R (seq 500), not appended at the tail.
+      expect(el.innerHTML).toBe('<p>q</p><b>p</b><p>r</p>')
+      expect(validHtml(el.innerHTML)).toBe(true)
+      expect(node.rope.serialize()).toBe(el.innerHTML)
+      // A later op still merges in sorted order after the drained one.
+      node.mergeOp(S)
+      expect(el.innerHTML).toBe('<p>q</p><b>p</b><p>r</p><p>s</p>')
       expect(validHtml(el.innerHTML)).toBe(true)
       expect(node.rope.serialize()).toBe(el.innerHTML)
     })
