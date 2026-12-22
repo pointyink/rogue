@@ -235,6 +235,39 @@ describe('v3 snapshot bootstrap', () => {
     expect(FakeWebSocket.instances[0].url).toContain(`since=${encodeURIComponent('{"2":4}')}`)
   })
 
+  it('does not claim a rejected envelope in snapshot floors', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => meta({ id: 'new' }) })))
+    const snapBytes = new Uint8Array([1, 2, 3])
+    const client = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      // Envelope 5:1 applies; 5:2 is refused by the validator (deterministic
+      // rejection, not a park) and is in neither the doc nor the durable floor.
+      mergeOp: (/** @type {Uint8Array} */ p) => (p[6] === 2 ? 'rejected' : 'applied'),
+      getToken: () => Promise.resolve('tok'),
+      format: 'v3',
+      replicaId: 4,
+      persist: false,
+      snapshot: () => snapBytes,
+    })
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', epoch: 0, replicas: { '5': { floor: 2, next: 3 } } })))
+    ws.emit(envFrame(5, 1, v3Body(5, 1)))
+    ws.emit(envFrame(5, 2, v3Body(5, 2)))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await tick()
+
+    const uploaded = await client.saveSnapshot()
+    expect(uploaded?.id).toBe('new')
+    const call = vi.mocked(fetch).mock.calls.find((c) => c[1]?.method === 'POST')
+    // sync_state says replica 5 is at floor 2, but envelope 2 was rejected: the
+    // snapshot does not contain it, so the horizon must stop below it.
+    expect(decodeURIComponent(String(call?.[0]))).toContain('floors={"5":1}')
+  })
+
   it('saveSnapshot uploads the snapshot with contiguous durable floors', async () => {
     vi.stubGlobal('fetch', vi.fn(async (/** @type {string} */ url, /** @type {any} */ init = {}) => {
       if ((init.method ?? 'GET') === 'GET' && String(url).endsWith('/snapshots')) return { ok: true, json: async () => [] }

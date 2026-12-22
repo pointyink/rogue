@@ -387,6 +387,13 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   // Did anything fail to merge on this connection? If not, a full replay of the
   // omitted replicas has healed them.
   let failedThisSync = false
+  // Did the engine *reject* an op on this connection (deterministic validator
+  // refusal, not a park)? A rejected op is cached and applied in neither the
+  // document nor the durable envelope floor, so the snapshot horizon must not
+  // bridge past it: a snapshot floor that claims an envelope the body does not
+  // contain would hide that op from every R3S1 client for good (the same
+  // "fixed validator reconsiders rejected ops" guarantee REJECT_VERSION keeps).
+  let rejectedThisSync = false
 
   // Replicas this connection is replaying in full (omitted from `since`).
   /** @type {Set<string>} */
@@ -525,7 +532,8 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     /** @type {ApplyOutcome} */
     let outcome
     try {
-      outcome = mergeOp(payload) ?? 'applied' 
+      outcome = mergeOp(payload) ?? 'applied'
+      if (outcome === 'rejected') rejectedThisSync = true
       // Only a *parked* op is a hole: 'deferred' merely means an IME owns the DOM
       // and it will be applied on composition end — flagging it as a gap would
       // burn the repair budget and log a false "unresolved".
@@ -802,7 +810,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
             // sync_state floors are the authoritative durable cursor; merging
             // them keeps snapshot horizons useful even when this page loaded
             // from local cache and the tail was empty.
-            if (isV3 && !failedThisSync && lastSyncState?.replicas) {
+            if (isV3 && !failedThisSync && !rejectedThisSync && lastSyncState?.replicas) {
               for (const [rep, st] of Object.entries(lastSyncState.replicas)) {
                 const floor = /** @type {{ floor?: unknown }} */ (st)?.floor
                 if (typeof floor === 'number' && floor > 0) {
@@ -896,6 +904,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     setStatus('connecting')
     ready = false
     failedThisSync = false
+    rejectedThisSync = false
     sawSyncState = false
     lastSyncState = null
 

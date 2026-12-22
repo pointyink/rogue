@@ -2181,6 +2181,9 @@ export async function createRogueNode({
       maxGid = null;
       rejected.clear();
       skipped.clear();
+      // A snapshot replaces the document wholesale: ops parked against the old
+      // state can never merge into the restored fold.
+      parkedOps.length = 0;
       cursorIds = null;
       ca = null;
       undoDepth = 0;
