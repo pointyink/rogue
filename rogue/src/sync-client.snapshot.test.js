@@ -5,12 +5,45 @@ import { encodeEnvelope } from './v3/envelope.js'
 import * as ackV0 from '@pointyink/serde/ack_v0'
 import { cachedRows, maxEnvSeqPerReplica } from './doc-cache.js'
 
+// In-memory outbox standing in for the IndexedDB oplog, so the tests can see
+// the persisted env_seq and what a reload/resend actually sends.
+const outbox = vi.hoisted(() => {
+  /** @type {Map<string, { docId: string, id: string, payload: Uint8Array, ts: number, envSeq?: number }>} */
+  const rows = new Map()
+  /** @param {string} docId @param {string} id */
+  const key = (docId, id) => `${docId}/${id}`
+  return { rows, key }
+})
 vi.mock('./oplog.js', () => ({
-  enqueue: vi.fn(() => Promise.resolve()),
-  ackMany: vi.fn(() => Promise.resolve()),
-  pendingFor: vi.fn(() => Promise.resolve([])),
-  pendingCount: vi.fn(() => Promise.resolve(0)),
-  clearDoc: vi.fn(() => Promise.resolve()),
+  enqueue: vi.fn(
+    async (
+      /** @type {string} */ docId,
+      /** @type {string} */ id,
+      /** @type {Uint8Array} */ payload,
+      /** @type {{ envSeq?: number } | undefined} */ opts,
+    ) => {
+      /** @type {{ docId: string, id: string, payload: Uint8Array, ts: number, envSeq?: number }} */
+      const row = { docId, id, payload, ts: outbox.rows.size }
+      if (opts && Number.isInteger(opts.envSeq)) row.envSeq = opts.envSeq
+      outbox.rows.set(outbox.key(docId, id), row)
+    },
+  ),
+  setEnvSeq: vi.fn(async (/** @type {string} */ docId, /** @type {string} */ id, /** @type {number} */ envSeq) => {
+    const row = outbox.rows.get(outbox.key(docId, id))
+    if (row) row.envSeq = envSeq
+  }),
+  ackMany: vi.fn(async (/** @type {string} */ docId, /** @type {string[]} */ ids) => {
+    for (const id of ids) outbox.rows.delete(outbox.key(docId, id))
+  }),
+  pendingFor: vi.fn(async (/** @type {string} */ docId) =>
+    [...outbox.rows.values()].filter((r) => r.docId === docId).sort((a, b) => a.ts - b.ts),
+  ),
+  pendingCount: vi.fn(async (/** @type {string} */ docId) =>
+    [...outbox.rows.values()].filter((r) => r.docId === docId).length,
+  ),
+  clearDoc: vi.fn(async (/** @type {string} */ docId) => {
+    for (const [k, r] of outbox.rows) if (r.docId === docId) outbox.rows.delete(k)
+  }),
 }))
 vi.mock('./doc-cache.js', () => ({
   cacheOp: vi.fn(() => Promise.resolve()),
@@ -104,6 +137,7 @@ function stubSnapshotFetch({ list = [], blobs = {}, restored = true }) {
 
 beforeEach(() => {
   FakeWebSocket.instances = []
+  outbox.rows.clear()
   vi.clearAllMocks()
   vi.stubGlobal('WebSocket', FakeWebSocket)
   vi.mocked(cachedRows).mockResolvedValue([])
@@ -266,6 +300,97 @@ describe('v3 snapshot bootstrap', () => {
     // sync_state says replica 5 is at floor 2, but envelope 2 was rejected: the
     // snapshot does not contain it, so the horizon must stop below it.
     expect(decodeURIComponent(String(call?.[0]))).toContain('floors={"5":1}')
+  })
+
+  it('owns the envelope seq with the outbox row: a resend after an ack loss is byte-identical', async () => {
+    /** @param {number} floor @param {number} next */
+    const syncState = (floor, next) =>
+      frame(
+        DISC_JSON,
+        json({ type: 'sync_state', format: 'v3', addressing: 'batch', replicas: { '4': { floor, next } } }),
+      )
+    const opts = {
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp: () => /** @type {'applied'} */ ('applied'),
+      getToken: () => Promise.resolve('tok'),
+      format: /** @type {'v3'} */ ('v3'),
+      replicaId: 4,
+      persist: false,
+    }
+
+    // First session: the op is assigned env_seq 1 and persisted with the row.
+    const c1 = createSyncClient(opts)
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws1 = FakeWebSocket.instances[0]
+    ws1.open()
+    ws1.emit(syncState(0, 1))
+    ws1.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await tick()
+    c1.send(v3Body(4, 1, 1))
+    await vi.waitFor(() => expect(ws1.sent).toHaveLength(1))
+    const row = outbox.rows.get(outbox.key('doc-v3', '4:1'))
+    expect(row?.envSeq).toBe(1)
+    const firstEnvelope = ws1.sent[0]
+
+    // Reload with the same outbox and the server still at floor 0: the retry
+    // sends the same envelope bytes at the same seq (idempotent re-ack).
+    const c2 = createSyncClient(opts)
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2))
+    const ws2 = FakeWebSocket.instances[1]
+    ws2.open()
+    ws2.emit(syncState(0, 1))
+    ws2.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await vi.waitFor(() => expect(ws2.sent).toHaveLength(1))
+    expect(ws2.sent[0]).toEqual(firstEnvelope)
+
+    // A server floor at 1 means the lost ack's envelope is already durable:
+    // the reload drops the row instead of resending, and the next op takes 2.
+    const c3 = createSyncClient(opts)
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(3))
+    const ws3 = FakeWebSocket.instances[2]
+    ws3.open()
+    ws3.emit(syncState(1, 2))
+    ws3.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await tick()
+    expect(outbox.rows.size).toBe(0)
+    expect(ws3.sent).toHaveLength(0)
+    c3.send(v3Body(4, 2, 2))
+    await vi.waitFor(() => expect(ws3.sent).toHaveLength(1))
+    expect(outbox.rows.get(outbox.key('doc-v3', '4:2'))?.envSeq).toBe(2)
+  })
+
+  it('sends queued v3 ops in envelope order, never jumping an unsequenced one', async () => {
+    // Two edits made before the socket is up: both queue without an env_seq.
+    // At sync_done they take consecutive seqs in creation order — envelope
+    // order has to match inner order or receivers reject the stream.
+    const c = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp: () => /** @type {'applied'} */ ('applied'),
+      getToken: () => Promise.resolve('tok'),
+      format: /** @type {'v3'} */ ('v3'),
+      replicaId: 4,
+      persist: false,
+    })
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+    c.send(v3Body(4, 1, 1))
+    c.send(v3Body(4, 2, 2))
+    await vi.waitFor(() => expect(outbox.rows.size).toBe(2))
+    expect([...outbox.rows.values()].every((r) => r.envSeq === undefined)).toBe(true)
+
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', replicas: { '4': { floor: 0, next: 1 } } })))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(2))
+    /** @param {Uint8Array} f */
+    const envSeqOf = (f) => new DataView(f.buffer, f.byteOffset + 6 + 8, 4).getUint32(0, true)
+    expect(envSeqOf(ws.sent[0])).toBe(1)
+    expect(envSeqOf(ws.sent[1])).toBe(2)
+    // The rows now own their seqs (persisted before the frames went out).
+    expect(outbox.rows.get(outbox.key('doc-v3', '4:1'))?.envSeq).toBe(1)
+    expect(outbox.rows.get(outbox.key('doc-v3', '4:2'))?.envSeq).toBe(2)
   })
 
   it('saveSnapshot uploads the snapshot with contiguous durable floors', async () => {

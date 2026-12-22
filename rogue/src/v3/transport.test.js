@@ -3,11 +3,12 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createSyncClient } from '../sync-client.js'
 import { encodeEnvelope, decodeEnvelope } from './envelope.js'
 import * as ackV0 from '@pointyink/serde/ack_v0'
-import { enqueue, ackMany, pendingFor } from '../oplog.js'
+import { enqueue, setEnvSeq, ackMany, pendingFor } from '../oplog.js'
 import { cacheOp, cachedRows, maxEnvSeqPerReplica, markAcked } from '../doc-cache.js'
 
 vi.mock('../oplog.js', () => ({
   enqueue: vi.fn(() => Promise.resolve()),
+  setEnvSeq: vi.fn(() => Promise.resolve()),
   ackMany: vi.fn(() => Promise.resolve()),
   pendingFor: vi.fn(() => Promise.resolve([])),
   pendingCount: vi.fn(() => Promise.resolve(0)),
@@ -124,7 +125,8 @@ describe('v3 sync-client transport', () => {
     const len = sentView.getUint32(2, true)
     const env = decodeEnvelope(ws.sent[0].subarray(6, 6 + len))
     expect(env).toEqual({ replica: 4, envSeq: 3, body })
-    expect(enqueue).toHaveBeenCalledWith('doc-1', '4:7', body)
+    // The outer seq is assigned in the transport and persisted with the outbox row.
+    expect(enqueue).toHaveBeenCalledWith('doc-1', '4:7', body, { envSeq: 3 })
 
     // Server acks the envelope address; the pending queue drops by inner id.
     ws.emit(frame(DISC_ACK, ackV0.encode([{ replica_id: 4, sequence: 3 }])))
@@ -251,6 +253,55 @@ describe('v3 sync-client transport', () => {
     const env = decodeEnvelope(ws.sent[0].subarray(6, 6 + v.getUint32(2, true)))
     expect(env?.envSeq).toBe(1)
     expect(env?.body).toEqual(body)
+    // The queued op had no seq yet; the replay assigned and persisted one.
+    expect(setEnvSeq).toHaveBeenCalledWith('doc-1', '4:9', 1)
+  })
+
+  it('runs a v2 client and a v3 client side by side without sharing envelope state', async () => {
+    // Both formats on one page: v2 has no outer envelope and never grows an
+    // env_seq; the v3 client's seq assignment stays its own.
+    const v2 = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-1',
+      docId: 'doc-v2',
+      mergeOp: () => {},
+      getToken: () => Promise.resolve('tok'),
+      persist: false,
+    })
+    const v3 = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-1',
+      docId: 'doc-v3',
+      mergeOp: () => {},
+      getToken: () => Promise.resolve('tok'),
+      format: /** @type {'v3'} */ ('v3'),
+      replicaId: 4,
+      persist: false,
+    })
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2))
+    const wsV2 = FakeWebSocket.instances[0]
+    const wsV3 = FakeWebSocket.instances[1]
+    wsV2.open()
+    wsV3.open()
+    wsV2.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    wsV3.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', replicas: { '4': { floor: 0, next: 1 } } })))
+    wsV3.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await tick()
+
+    // A v2 op payload: first 6 bytes are node_id_v0(replica, sequence).
+    const v2Body = new Uint8Array(10)
+    const dv = new DataView(v2Body.buffer)
+    dv.setUint16(0, 1, true)
+    dv.setUint32(2, 10, true)
+    v2.send(v2Body)
+    const v3Body = v3Frame(4, 7)
+    v3.send(v3Body)
+    await tick()
+
+    expect(new DataView(wsV2.sent[0].buffer, wsV2.sent[0].byteOffset).getUint16(0, true)).toBe(DISC_MULTI_OP)
+    // v2's outbox row carries no envelope seq: the third argument only.
+    expect(enqueue).toHaveBeenCalledWith('doc-v2', '1:10', v2Body)
+    expect(new DataView(wsV3.sent[0].buffer, wsV3.sent[0].byteOffset).getUint16(0, true)).toBe(DISC_OPAQUE_ENVELOPE)
+    expect(enqueue).toHaveBeenCalledWith('doc-v3', '4:7', v3Body, { envSeq: 1 })
+    expect(vi.mocked(enqueue).mock.calls.filter((c) => c[0] === 'doc-v2').every((c) => c.length === 3)).toBe(true)
   })
 
   it('refuses to become ready or send when sync_done arrives without sync_state', async () => {
