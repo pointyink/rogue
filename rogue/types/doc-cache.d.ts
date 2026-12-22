@@ -129,4 +129,4 @@ export function addRejectedGid(docId: string, gid: string, at?: {
  * @param {string} docId
  */
 export function clearDoc(docId: string): Promise<void>;
-export const REJECT_VERSION: "0.8.3";
+export const REJECT_VERSION: "0.8.4";
