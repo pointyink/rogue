@@ -1360,7 +1360,15 @@ pub const Doc = struct {
     /// Is (replica, seq) a character of a skipped insert run? Ops anchored to
     /// or targeting such a char are rejected transitively: the content they
     /// reference does not exist in this fold.
-    fn isSkippedChar(self: *const Doc, replica: u16, seq: u32) bool {
+    fn isSkippedChar(self: *Doc, replica: u16, seq: u32) bool {
+        // Fast path through the dense per-replica seq index ("the set"): a
+        // skipped insert run marks its rank at every char seq and has no text
+        // slot, so an ordinary missing anchor (never applied) is O(1) out.
+        if (self.appliedRank(.{ .replica = replica, .seq = seq }) == null) return false;
+        if (self.slotOf(replica, seq) != 0) return false;
+        // Confirm it is inside a skipped insert run (a ghost hide/show also has
+        // a rank but no slots, and is not a character). Reached only when a
+        // reference is missing, so the scan is off the hot path.
         var i: usize = self.skips.items.len;
         while (i > 0) {
             i -= 1;
@@ -1436,7 +1444,18 @@ pub const Doc = struct {
             .rank = op_rank,
             .removed_len = removed_len,
         } });
-        self.recordRank(op_slab, op_id.seq, op_rank);
+        // Mark every consumed seq of an insert run as applied (a normal apply
+        // records the head; the whole run is marked here so the dense index
+        // answers isSkippedChar for any anchor inside the run in O(1)).
+        switch (op.*) {
+            .insert => |o| {
+                var ci: u32 = 0;
+                while (ci < o.text.len) : (ci += 1) {
+                    self.recordRank(op_slab, op_id.seq + ci, op_rank);
+                }
+            },
+            .hide, .show => self.recordRank(op_slab, op_id.seq, op_rank),
+        }
         self.max_rank = @max(self.max_rank, op_rank);
         for (removed_buf[0..removed_len]) |dep| _ = self.frontierRemove(dep.key());
         try self.frontierPut(.{
@@ -1475,7 +1494,11 @@ pub const Doc = struct {
         if (!top.id.eql(rec.id)) return error.InvalidUnapply;
         _ = self.skips.pop();
         self.skip_deps.items.len = top.deps_start;
-        self.forget(rec.id);
+        const run: u32 = if (top.text_len == 0) 1 else top.text_len;
+        var fi: u32 = 0;
+        while (fi < run) : (fi += 1) {
+            self.forget(.{ .replica = rec.id.replica, .seq = rec.id.seq + fi });
+        }
         const start = self.removed_pool.items.len - rec.removed_len;
         try self.restoreFrontier(self.removed_pool.items[start..], rec.id);
         self.removed_pool.items.len = start;
@@ -2118,12 +2141,18 @@ pub const Doc = struct {
     }
 
     fn lowestInRange(self: *Doc, start: usize, end: usize) EventId {
-        var best = recordId(self.applied_log.items[start]);
-        for (self.applied_log.items[start + 1 .. end]) |r| {
+        // Cursors name real ops, never ghosts: undo/redo walk straight past a
+        // rejected unit (selection skips them too).
+        var best: ?EventId = null;
+        for (self.applied_log.items[start..end]) |r| {
+            switch (r) {
+                .skip => continue,
+                else => {},
+            }
             const id = recordId(r);
-            if (self.orderAfter(best, id)) best = id;
+            if (best == null or self.orderAfter(best.?, id)) best = id;
         }
-        return best;
+        return best orelse recordId(self.applied_log.items[start]);
     }
 
     /// Build the compensating ops for the applied range [start, end): undo
@@ -2834,8 +2863,15 @@ pub const Doc = struct {
             try doc.skip_deps.ensureTotalCapacity(allocator, snap.skip_deps_replica.len);
             var si: usize = 0;
             while (si < snap.skip_replica.len) : (si += 1) {
-                const ix = try doc.ensureSeq(snap.skip_replica[si], snap.skip_seq[si]);
-                doc.recordRank(ix, snap.skip_seq[si], snap.skip_rank[si]);
+                const slen = snap.skip_len[si];
+                const last_seq = @as(u64, snap.skip_seq[si]) + (if (slen == 0) @as(u64, 0) else @as(u64, slen) - 1);
+                if (last_seq > std.math.maxInt(u32)) return error.InvalidSnapshot;
+                const ix = try doc.ensureSeq(snap.skip_replica[si], @intCast(last_seq));
+                const run: u32 = if (slen == 0) 1 else slen;
+                var ci: u32 = 0;
+                while (ci < run) : (ci += 1) {
+                    doc.recordRank(ix, snap.skip_seq[si] + ci, snap.skip_rank[si]);
+                }
                 const dstart = snap.skip_off[si];
                 const dend = snap.skip_off[si + 1];
                 const deps_len = dend - dstart;
@@ -5526,4 +5562,69 @@ test "resuming restore as a replica whose only event is a skipped insert run res
     try std.testing.expectEqual(@as(u16, 2), next.id.replica);
     try std.testing.expectEqual(@as(u32, 4), next.id.seq);
     try std.testing.expectEqual(@as(u32, 2), restored.visibleLength());
+}
+
+test "an op anchored inside a skipped insert run folds as a ghost" {
+    var writer = try Doc.init(std.testing.allocator, 1, 64);
+    defer writer.deinit();
+    const op_a = try writer.localInsert(0, &[_]u16{'a'});
+    const run = try writer.localInsert(1, &[_]u16{ 'x', 'y', 'z' });
+    try std.testing.expectEqual(@as(usize, 3), run.text.len);
+
+    var child_writer = try Doc.init(std.testing.allocator, 2, 64);
+    defer child_writer.deinit();
+    _ = try child_writer.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    _ = try child_writer.apply(MultiOp.init(&.{.{ .insert = run }}));
+    // In "axyz", inserting at 3 anchors to 'y' — the middle char of the run.
+    const child = try child_writer.localInsert(3, &[_]u16{'Q'});
+    try std.testing.expect(child.anchor != null);
+    try std.testing.expectEqual(run.id.seq + 1, child.anchor.?.seq);
+
+    var doc = try Doc.init(std.testing.allocator, 9, 64);
+    defer doc.deinit();
+    _ = try doc.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    _ = try doc.skipUnit(MultiOp.init(&.{.{ .insert = run }}));
+    try expectRender(&doc, "a");
+    // Anchored into the skipped run: folds as a ghost via the dense index
+    // check, not a MissingAnchor error.
+    try std.testing.expectEqual(@as(u32, 1), try doc.apply(MultiOp.init(&.{.{ .insert = child }})));
+    try expectRender(&doc, "a");
+}
+
+test "undo and redo skip past a rejected unit" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const own_a = try doc.localInsert(0, &[_]u16{'a'});
+    var ghost = InsertOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 2,
+        .anchor = null,
+        .text = &[_]u16{'z'},
+    };
+    ghost.deps[0] = own_a.id;
+    ghost.deps_len = 1;
+    try std.testing.expectEqual(@as(u32, 1), try doc.skipUnit(MultiOp.init(&.{.{ .insert = ghost }})));
+    const own_b = try doc.localInsert(1, &[_]u16{'b'});
+
+    // The newest own unit is 'b'; the rejected unit is walked past, never undone.
+    var step1 = (try doc.undoOp(null)) orelse return error.NoUndo;
+    defer doc.freeStep(&step1);
+    try std.testing.expect(step1.cursor != null);
+    try std.testing.expect(step1.cursor.?.eql(own_b.id));
+
+    // Undoing below that cursor skips the rejected unit and lands on 'a'.
+    var step2 = (try doc.undoOp(step1.cursor)) orelse return error.NoUndo2;
+    defer doc.freeStep(&step2);
+    try std.testing.expect(step2.cursor.?.eql(own_a.id));
+    const hidden = switch (step2.ops[0]) {
+        .hide => |h| h.targets[0].id,
+        else => return error.NotHide,
+    };
+    try std.testing.expect(hidden.eql(own_a.id));
+
+    // Redo from 'a' walks forward to 'b' across the rejected unit too.
+    var redone = (try doc.redoOp(step2.cursor)) orelse return error.NoRedo;
+    defer doc.freeStep(&redone);
+    try std.testing.expect(redone.cursor != null);
+    try std.testing.expect(redone.cursor.?.eql(own_b.id));
 }
