@@ -2340,6 +2340,24 @@ pub const Doc = struct {
         return restoreSnapshot(allocator, snap, replica, ns);
     }
 
+    /// Restore a snapshot for a client that may already appear in the fold
+    /// (snapshot bootstrap after a reload, or any other participant restoring a
+    /// snapshot it authored events in). Unlike `fromSnapshot`, a used replica
+    /// id is allowed; its next seq continues past the highest seq of that
+    /// replica represented anywhere in the snapshot (nodes, frontier or
+    /// visibility history). `fromSnapshotForReplay` remains the strict rebase
+    /// path with a caller-supplied confirmed floor.
+    pub fn fromSnapshotResuming(allocator: std.mem.Allocator, snap: *const Snapshot, replica: u16) !Doc {
+        if (replica == 0) return error.InvalidReplica;
+        const ns: u32 = if (snap.author == replica) snap.next_seq else blk: {
+            const used = maxSeqForReplica(snap, replica);
+            if (used == 0) break :blk 1;
+            if (used == std.math.maxInt(u32)) return error.OutOfRange;
+            break :blk used + 1;
+        };
+        return restoreSnapshot(allocator, snap, replica, ns);
+    }
+
     /// Highest consumed seq of `replica` represented anywhere in the snapshot:
     /// insert chars, visibility history events, or frontier heads.
     fn maxSeqForReplica(snap: *const Snapshot, replica: u16) u32 {
@@ -2836,6 +2854,42 @@ test "snapshot restore rejects reusing a replica id in the snapshot" {
         error.ReplicaAlreadyUsed,
         Doc.fromSnapshot(std.testing.allocator, &snap, 2),
     );
+}
+
+test "fromSnapshotResuming continues a replica already in the snapshot" {
+    // Replica 1 inserts; replica 2 merges and inserts; snapshot from 2 contains
+    // both. A resuming restore as replica 1 (a participant, not the author)
+    // succeeds and mints seq above its highest represented event.
+    var doc1 = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc1.deinit();
+    const op1 = try doc1.localInsert(0, &[_]u16{'a'});
+
+    var doc2 = try Doc.init(std.testing.allocator, 2, 64);
+    defer doc2.deinit();
+    _ = try doc2.apply(MultiOp.one(&.{ .insert = op1 }));
+    const op2 = try doc2.localInsert(1, &[_]u16{'b'});
+    _ = try doc1.apply(MultiOp.one(&.{ .insert = op2 }));
+
+    var snap = try doc2.snapshotAlloc(std.testing.allocator);
+    defer snap.deinit();
+
+    // The strict path still refuses; resuming allows it with a safe clock.
+    try std.testing.expectError(error.ReplicaAlreadyUsed, Doc.fromSnapshot(std.testing.allocator, &snap, 1));
+    var restored = try Doc.fromSnapshotResuming(std.testing.allocator, &snap, 1);
+    defer restored.deinit();
+    try expectRender(&restored, "ab");
+    const next = try restored.localInsert(2, &[_]u16{'!'});
+    try std.testing.expectEqual(@as(u16, 1), next.id.replica);
+    try std.testing.expect(next.id.seq > op1.id.seq);
+    try std.testing.expectEqual(@as(u32, op1.id.seq + 1), next.id.seq);
+
+    // Author restore keeps snap.next_seq; an unused replica starts at 1.
+    var as_author = try Doc.fromSnapshotResuming(std.testing.allocator, &snap, 2);
+    defer as_author.deinit();
+    try std.testing.expectEqual(doc2.next_seq, as_author.next_seq);
+    var fresh = try Doc.fromSnapshotResuming(std.testing.allocator, &snap, 9);
+    defer fresh.deinit();
+    try std.testing.expectEqual(@as(u32, 1), fresh.next_seq);
 }
 
 test "serialized tiebreak is (rank, replica, seq)" {

@@ -2130,14 +2130,20 @@ export async function createRogueNode({
         for (const [, payload] of retry) applyOp(payload);
       }
       loading = false;
-      // Do NOT drain parked ops here: a parked op's gid can sort below the head,
-      // and appending it to the CRDT's application-order stack would break the
-      // sorted-tail assumption the out-of-order path relies on. Parked ops are
-      // drained by the next live applyOp instead (as before).
       if (!validateHtml(crdt.render() ?? "", editorRoot)) {
+        // recoverLoad replays the tail without the dirty op and drains the
+        // parked set itself once the replay is ordered again.
         recoverLoad();
         return;
       }
+      // Tail streams arrive in per-replica order, so an op from one replica can
+      // depend on an op from another that sorts later and park during the load.
+      // Drain the parked set now through applyOp's ordering path (which reverts
+      // and replays the tail when an op sorts below the head — never a direct
+      // merge, so group_order stays sorted); otherwise the document loads
+      // incomplete until the next live edit. Only after validation: a parked op
+      // applied over a dirty render would be rejected instead of recovered.
+      drainParked();
       dom.forceFullRender();
     },
 
@@ -2175,6 +2181,9 @@ export async function createRogueNode({
       maxGid = null;
       rejected.clear();
       skipped.clear();
+      // A snapshot replaces the document wholesale: ops parked against the old
+      // state can never merge into the restored fold.
+      parkedOps.length = 0;
       cursorIds = null;
       ca = null;
       undoDepth = 0;

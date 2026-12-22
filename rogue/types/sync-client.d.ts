@@ -2,7 +2,7 @@
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format, replicaId, persist }: SyncClientOptions): SyncClient;
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format, replicaId, persist, snapshot, restoreSnapshot }: SyncClientOptions): SyncClient;
 export type ApplyOutcome = "applied" | "parked" | "rejected" | "deferred";
 /**
  * `persist` defaults to true: every merged op is appended to the IndexedDB doc
@@ -52,6 +52,8 @@ export type SyncClientOptions = {
     format?: "v2" | "v3";
     replicaId?: number;
     persist?: boolean;
+    snapshot?: () => Uint8Array | null;
+    restoreSnapshot?: (bytes: Uint8Array) => boolean;
 };
 export type SyncClient = {
     send: (payload: Uint8Array) => void;
@@ -71,4 +73,6 @@ export type SyncClient = {
     destroy: () => void;
     isReady: () => boolean;
     pendingCount: () => Promise<number>;
+    saveSnapshot: () => Promise<import("./v3/snapshots.js").SnapshotMeta | null>;
+    snapshotUsed: () => import("./v3/snapshots.js").SnapshotMeta | null;
 };

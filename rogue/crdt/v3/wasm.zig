@@ -56,6 +56,36 @@ const out_cap: usize = 8 << 20;
 var in_buf: [in_cap]u8 align(8) = undefined;
 var out_buf: [out_cap]u8 align(8) = undefined;
 
+/// Growable blob buffer for snapshot / restore / history payloads, which are
+/// much larger than the fixed op buffers at scale (a 1M-char snapshot is ~17 MB).
+/// Allocated on demand from the raw allocator (not the counting document
+/// allocator, so `v3_used_bytes` stays document memory). JS writes/reads it via
+/// `v3_snap_ptr()`; it is reused across calls and freed on init/deinit.
+const raw_alloc = if (builtin.target.cpu.arch.isWasm())
+    std.heap.wasm_allocator
+else
+    std.heap.page_allocator;
+var snap_buf: ?[]align(8) u8 = null;
+
+fn ensureSnapCap(len: usize) bool {
+    if (len == 0) return false;
+    if (snap_buf) |b| if (b.len >= len) return true;
+    if (snap_buf) |b| {
+        raw_alloc.free(b);
+        snap_buf = null;
+    }
+    const b = raw_alloc.alignedAlloc(u8, .@"8", len) catch return false;
+    snap_buf = b;
+    return true;
+}
+
+fn freeSnap() void {
+    if (snap_buf) |b| {
+        raw_alloc.free(b);
+        snap_buf = null;
+    }
+}
+
 var doc: ?*Doc = null;
 var out_len: u32 = 0;
 
@@ -181,6 +211,61 @@ export fn v3_out_len() u32 {
     return out_len;
 }
 
+/// Pointer to the growable snapshot/history buffer (0 when none is allocated).
+export fn v3_snap_ptr() u32 {
+    if (snap_buf) |b| return @intCast(@intFromPtr(b.ptr));
+    return 0;
+}
+
+export fn v3_snap_cap() u32 {
+    if (snap_buf) |b| return @intCast(b.len);
+    return 0;
+}
+
+/// Ensure the snapshot/history buffer can hold `len` bytes. Returns 0 on
+/// success, E_INVALID for zero, E_OOM when linear memory cannot grow.
+export fn v3_snap_reserve(len: u32) i32 {
+    if (len == 0) return E_INVALID;
+    if (!ensureSnapCap(len)) return E_OOM;
+    return 0;
+}
+
+/// Serialize the full document into the growable snapshot buffer and return its
+/// byte length. Unlike `v3_snapshot`, this is not bounded by `out_cap`.
+export fn v3_snapshot_dyn() i32 {
+    const d = doc orelse return E_STATE;
+    if (batch_on) return E_STATE;
+    var tmp = std.heap.ArenaAllocator.init(counting.allocator());
+    defer tmp.deinit();
+    const snap = d.snapshotAlloc(tmp.allocator()) catch |e| return status(e);
+    const bytes = snapshot_codec.encode(tmp.allocator(), &snap) catch |e| return switch (e) {
+        error.OutOfMemory => E_OOM,
+        error.OutOfRange => E_OVERFLOW,
+        else => E_INVALID,
+    };
+    if (!ensureSnapCap(bytes.len)) return E_OOM;
+    @memcpy(snap_buf.?[0..bytes.len], bytes);
+    return @intCast(bytes.len);
+}
+
+/// Replace the document with a snapshot from the growable buffer (JS writes it
+/// via `v3_snap_ptr()` after `v3_snap_reserve(len)`). Same semantics as
+/// `v3_restore`, without the 1 MB `in_cap`.
+export fn v3_restore_dyn(len: u32) i32 {
+    const b = snap_buf orelse return E_INVALID;
+    if (len == 0 or len > b.len) return E_INVALID;
+    return restoreBytes(b[0..len]);
+}
+
+/// Load snapshot-origin ops from the growable buffer (JS writes it via
+/// `v3_snap_ptr()` after `v3_snap_reserve(len)`). Same semantics as
+/// `v3_load_history`, without the 1 MB `in_cap`.
+export fn v3_load_history_dyn(len: u32) i32 {
+    const b = snap_buf orelse return E_INVALID;
+    if (len == 0 or len > b.len) return E_INVALID;
+    return loadHistoryBytes(b[0..len]);
+}
+
 /// Create the document. `cap` is the expected character count; the doc grows by
 /// doubling from there. 0 on success.
 export fn v3_init(replica: u16, cap: u32) i32 {
@@ -192,6 +277,7 @@ export fn v3_init(replica: u16, cap: u32) i32 {
     last_cursor = 0;
     _ = batch_arena.reset(.retain_capacity);
     if (replica == 0) return E_INVALID;
+    freeSnap();
     if (doc) |d| {
         d.deinit();
         counting.allocator().destroy(d);
@@ -217,6 +303,7 @@ export fn v3_deinit() void {
     batch_on = false;
     last_cursor = 0;
     _ = batch_arena.reset(.retain_capacity);
+    freeSnap();
     if (doc) |d| {
         d.deinit();
         counting.allocator().destroy(d);
@@ -417,19 +504,26 @@ export fn v3_snapshot() i32 {
 }
 
 /// Replace the current document with a snapshot decoded from `in_buf[0..len]`,
-/// keeping the initialized replica id. 0 on success, negative status on error;
-/// a failed restore leaves the old document untouched.
+/// keeping the initialized replica id. A replica that already appears in the
+/// snapshot resumes its clock past its highest represented seq (snapshot
+/// bootstrap can hand this client any snapshot, including one it wrote into).
+/// 0 on success, negative status on error; a failed restore leaves the old
+/// document untouched.
 export fn v3_restore(len: u32) i32 {
+    if (len == 0 or len > in_cap) return E_INVALID;
+    return restoreBytes(in_buf[0..len]);
+}
+
+fn restoreBytes(bytes: []const u8) i32 {
     const d = doc orelse return E_STATE;
     if (batch_on) return E_STATE;
-    if (len == 0 or len > in_cap) return E_INVALID;
     var tmp = std.heap.ArenaAllocator.init(counting.allocator());
     defer tmp.deinit();
-    const snap = snapshot_codec.decode(tmp.allocator(), in_buf[0..len]) catch |e| return switch (e) {
+    const snap = snapshot_codec.decode(tmp.allocator(), bytes) catch |e| return switch (e) {
         error.OutOfMemory => E_OOM,
         else => E_INVALID,
     };
-    const fresh = Doc.fromSnapshot(counting.allocator(), &snap, d.replica) catch |e| return status(e);
+    const fresh = Doc.fromSnapshotResuming(counting.allocator(), &snap, d.replica) catch |e| return status(e);
     d.deinit();
     d.* = fresh;
     last_cursor = 0;
@@ -442,11 +536,15 @@ export fn v3_restore(len: u32) i32 {
 /// in `in_buf[0..len]` so `v3_unapply` can cross the snapshot boundary. Returns
 /// the number of snapshot-origin events loaded, or a negative status.
 export fn v3_load_history(len: u32) i32 {
+    if (len == 0 or len > in_cap) return E_INVALID;
+    return loadHistoryBytes(in_buf[0..len]);
+}
+
+fn loadHistoryBytes(bytes: []const u8) i32 {
     const d = doc orelse return E_STATE;
     if (batch_on) return E_STATE;
-    if (len == 0 or len > in_cap) return E_INVALID;
     _ = arena.reset(.retain_capacity);
-    const ops = decodePayload(arena.allocator(), in_buf[0..len]) catch return E_INVALID;
+    const ops = decodePayload(arena.allocator(), bytes) catch return E_INVALID;
     d.loadHistory(ops) catch |e| return status(e);
     return @intCast(d.appliedCount());
 }
@@ -1165,6 +1263,36 @@ test "abi: snapshot and restore round-trip; failed restore keeps the doc intact"
     const next_id = v3_id_at(2);
     try testing.expectEqual(@as(u16, 1), @as(u16, @truncate(next_id >> 32)));
     try testing.expectEqual(@as(u32, 5), @as(u32, @truncate(next_id)));
+}
+
+test "abi: dynamic snapshot/restore handles snapshots past the old 1 MB input cap" {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(i32, 0), v3_init(1, 130_000));
+    defer v3_deinit();
+    const n: usize = 120_000;
+    // Four 30k runs: one op cannot span more than SEQ_WINDOW seqs.
+    const chunk = n / 4;
+    for (0..chunk) |i| std.mem.writeInt(u16, in_buf[i * 2 ..][0..2], 'a', .little);
+    for (0..4) |k| {
+        const at: u32 = @intCast(k * chunk);
+        try testing.expect(v3_insert(at, 0, @intCast(chunk * 2)) > 0);
+    }
+    try testing.expectEqual(@as(u32, n), v3_vis_len());
+
+    const len = v3_snapshot_dyn();
+    try testing.expect(len > in_cap); // the old in_buf cap could not hold this
+    const snap = try a.dupe(u8, snap_buf.?[0..@intCast(len)]);
+    defer a.free(snap);
+
+    v3_deinit();
+    try testing.expectEqual(@as(i32, 0), v3_init(2, 130_000));
+    // Old restore refuses past in_cap; the dynamic path reserves + restores it.
+    try testing.expectEqual(E_INVALID, v3_restore(@intCast(snap.len)));
+    try testing.expectEqual(@as(i32, 0), v3_snap_reserve(@intCast(snap.len)));
+    @memcpy(snap_buf.?[0..snap.len], snap);
+    try testing.expectEqual(@as(i32, 0), v3_restore_dyn(@intCast(snap.len)));
+    try testing.expectEqual(@as(u32, n), v3_vis_len());
+    try testing.expectEqual(@as(i32, @intCast(n * 2)), v3_render());
 }
 
 test "abi: restored snapshot loads history and unapply crosses the snapshot boundary" {

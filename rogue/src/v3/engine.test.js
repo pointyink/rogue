@@ -275,6 +275,59 @@ describe('v3 engine (shell surface)', () => {
     }
   })
 
+  test('restoring a snapshot as a replica that appears in it resumes its clock', async () => {
+    const a = await replicaOf(1)
+    const b = await replicaOf(2)
+    const c = await replicaOf(1)
+    try {
+      const f1 = /** @type {Uint8Array} */ (insert(a, 0, 'a'))
+      expect(b.merge(f1)).toBe(1)
+      const f2 = /** @type {Uint8Array} */ (insert(b, 1, 'b'))
+      expect(a.merge(f2)).toBe(1)
+      // B snapshots a fold that contains replica 1's earlier event.
+      const snap = b.snapshot()
+      expect(snap).toBeInstanceOf(Uint8Array)
+      if (!snap) throw new Error('snapshot failed')
+      expect(c.restore(snap)).toBe(true)
+      expect(c.render()).toBe('ab')
+      // C is replica 1: its next op must be above the replica-1 event in snap.
+      const f3 = /** @type {Uint8Array} */ (insert(c, 2, '!'))
+      expect(c.payloadGid(f3).replica).toBe(1)
+      expect(c.payloadGid(f3).seq).toBeGreaterThan(1)
+      expect(c.render()).toBe('ab!')
+      expect(a.merge(f3)).toBe(1)
+      expect(a.render()).toBe('ab!')
+    } finally {
+      a.deinit()
+      b.deinit()
+      c.deinit()
+    }
+  })
+
+  test('snapshot and restore cross the old 1 MB input cap', async () => {
+    const a = await replicaOf(1)
+    const b = await replicaOf(2)
+    try {
+      const chunk = 'x'.repeat(20_000)
+      for (let i = 0; i < 4; i++) insert(a, i * 20_000, chunk)
+      expect(a.visLen()).toBe(80_000)
+      const snap = a.snapshot()
+      expect(snap).toBeInstanceOf(Uint8Array)
+      if (!snap) throw new Error('snapshot failed')
+      expect(snap.byteLength).toBeGreaterThan(1 << 20)
+      expect(b.restore(snap)).toBe(true)
+      expect(b.visLen()).toBe(80_000)
+      expect(b.renderText().length).toBe(80_000)
+      b.beginBatch()
+      expect(b.hide(0, 1)).toBe(true)
+      expect(b.commitBatch()).toBeInstanceOf(Uint8Array)
+      expect(b.renderText().length).toBe(79_999)
+    } finally {
+      a.deinit()
+      b.deinit()
+    }
+  })
+
   test('snapshot and restore round-trip full state', async () => {
     const a = await replicaOf(1)
     try {

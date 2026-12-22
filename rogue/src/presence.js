@@ -94,6 +94,9 @@ export function createPresence({ crdt, rope, element, doc, win, send }) {
   let timer = null
   let lastSent = ''
   let destroyed = false
+  /** Whether this tab is visible; a hidden tab must not send a cursor that
+   *  arrives after its `visible:false` and resurrects the peer's caret. */
+  let visible = !doc.hidden
 
   /**
    * The local selection as anchors. A collapsed caret names the character it
@@ -197,15 +200,22 @@ export function createPresence({ crdt, rope, element, doc, win, send }) {
   }
 
   function sendCursor() {
-    if (destroyed) return
+    if (destroyed || !visible) return
     const cursor = cursorNow()
     if (cursor) transmit({ cursor, visible: true })
   }
 
-  /** @param {boolean} visible */
-  function sendVisible(visible) {
+  /** @param {boolean} next */
+  function sendVisible(next) {
     if (destroyed) return
-    if (!visible) {
+    visible = next
+    if (!next) {
+      // Cancel a debounced cursor send from before the tab hid: otherwise it
+      // lands after `visible:false` and brings the peer's caret back.
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
       // Keep the cursor in the frame so a peer that reopens the tab is not
       // guessed back in: the host drops the peer on visible:false.
       lastSent = ''
@@ -216,7 +226,7 @@ export function createPresence({ crdt, rope, element, doc, win, send }) {
   }
 
   function scheduleSend() {
-    if (destroyed) return
+    if (destroyed || !visible) return
     if (timer !== null) clearTimeout(timer)
     timer = setTimeout(() => {
       timer = null
@@ -292,6 +302,7 @@ export function createPresence({ crdt, rope, element, doc, win, send }) {
     destroy() {
       destroyed = true
       if (timer !== null) clearTimeout(timer)
+      timer = null
       clearInterval(prune)
       clearInterval(retry)
       doc.removeEventListener('selectionchange', scheduleSend)
