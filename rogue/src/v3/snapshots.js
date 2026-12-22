@@ -5,12 +5,17 @@
 // engine adapter (`node.crdt.snapshot()`), never parsed here.
 import { syncBaseUrlFromWsUrl } from '../replica.js'
 
+/** Snapshot body format (snapshot_codec magic). Uploaded in `engine_version`
+ *  so clients only bootstrap from a snapshot they can decode. */
+export const SNAPSHOT_FORMAT = 'R3S1'
+
 /**
  * @typedef {{
  *   wsUrl: string,
  *   docId: string,
  *   getToken: () => Promise<string>,
  *   engineVersion?: string,
+ *   floors?: Record<string, number>,
  * }} SnapshotOpts
  * @typedef {{
  *   id: string,
@@ -19,6 +24,7 @@ import { syncBaseUrlFromWsUrl } from '../replica.js'
  *   epoch: number,
  *   engine_version: string,
  *   created_at: string,
+ *   floors?: Record<string, number>,
  * }} SnapshotMeta
  */
 
@@ -54,7 +60,11 @@ export async function fetchSnapshot(opts) {
 
 /** @param {SnapshotOpts & { bytes: Uint8Array }} opts @returns {Promise<SnapshotMeta>} */
 export async function uploadSnapshot(opts) {
-  const q = opts.engineVersion ? `?engine_version=${encodeURIComponent(opts.engineVersion)}` : ''
+  const params = []
+  const version = opts.engineVersion ?? SNAPSHOT_FORMAT
+  if (version) params.push(`engine_version=${encodeURIComponent(version)}`)
+  if (opts.floors) params.push(`floors=${encodeURIComponent(JSON.stringify(opts.floors))}`)
+  const q = params.length ? `?${params.join('&')}` : ''
   const res = await snapshotRequest(opts, 'POST', q, opts.bytes)
   return res.json()
 }

@@ -102,7 +102,7 @@ function withTimeout(p, ms, fallback) {
  * engine node and (if enabled) the comments/suggestions APIs.
  *
  * @param {EditorSessionOptions} options
- * @returns {Promise<{ node: import('./sync.js').RogueNode, comments: import('./comments.js').Comments | null, suggestions: import('./suggestions.js').Suggestions | null, presence: { subscribe: (fn: (peers: import('./presence.js').Peer[]) => void) => () => void, destroy: () => void } | null, deleteDoc: () => void, pendingCount: () => Promise<number> }>}
+ * @returns {Promise<{ node: import('./sync.js').RogueNode, comments: import('./comments.js').Comments | null, suggestions: import('./suggestions.js').Suggestions | null, presence: { subscribe: (fn: (peers: import('./presence.js').Peer[]) => void) => () => void, destroy: () => void } | null, deleteDoc: () => void, pendingCount: () => Promise<number>, saveSnapshot: () => Promise<import('./v3/snapshots.js').SnapshotMeta | null>, snapshotUsed: () => import('./v3/snapshots.js').SnapshotMeta | null }>}
  */
 export async function createEditorSession({
   element,
@@ -399,6 +399,11 @@ export async function createEditorSession({
       onPresence: (msg) => presence?.receive(msg),
       onDocDeleted,
       onLimit,
+      // v3 snapshot bootstrap: restore the newest compatible snapshot before
+      // the op tail streams, and expose snapshot creation with the client's
+      // durable envelope floors. v2 ignores both.
+      snapshot: () => node.snapshot(),
+      restoreSnapshot: (bytes) => node.restore(bytes),
       // Verdicts the server has already recorded, delivered before the op
       // stream: skip them here (the ops arrive below), keep them locally so the
       // next load starts from the same set, and let endLoad validate once.
@@ -466,6 +471,13 @@ export async function createEditorSession({
     /** Unacked local ops (0 when there is no sync client). A recovery panel
      *  shows this as "N ops not sent" — the usual stuck-sync symptom. */
     pendingCount: () => (syncClient ? syncClient.pendingCount() : Promise.resolve(0)),
+    /** Upload a snapshot of the current document with its durable envelope
+     *  floors (v3 only). Multiple clients may snapshot; the server keeps the
+     *  newest few. */
+    saveSnapshot: () =>
+      syncClient ? syncClient.saveSnapshot() : Promise.resolve(null),
+    /** Metadata of the snapshot this session bootstrapped from, if any. */
+    snapshotUsed: () => (syncClient ? syncClient.snapshotUsed() : null),
   }
 }
 

@@ -1,0 +1,254 @@
+// @ts-check
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { createSyncClient } from './sync-client.js'
+import { encodeEnvelope } from './v3/envelope.js'
+import * as ackV0 from '@pointyink/serde/ack_v0'
+import { cachedRows, maxEnvSeqPerReplica } from './doc-cache.js'
+
+vi.mock('./oplog.js', () => ({
+  enqueue: vi.fn(() => Promise.resolve()),
+  ackMany: vi.fn(() => Promise.resolve()),
+  pendingFor: vi.fn(() => Promise.resolve([])),
+  pendingCount: vi.fn(() => Promise.resolve(0)),
+  clearDoc: vi.fn(() => Promise.resolve()),
+}))
+vi.mock('./doc-cache.js', () => ({
+  cacheOp: vi.fn(() => Promise.resolve()),
+  cachedRows: vi.fn(() => Promise.resolve([])),
+  maxSeqPerReplica: vi.fn(() => Promise.resolve({})),
+  maxEnvSeqPerReplica: vi.fn(() => Promise.resolve({})),
+  countPerReplica: vi.fn(() => Promise.resolve({})),
+  markAcked: vi.fn(() => Promise.resolve()),
+  REJECT_VERSION: '0.4.3',
+  clearDoc: vi.fn(() => Promise.resolve()),
+}))
+
+class FakeWebSocket {
+  /** @type {FakeWebSocket[]} */
+  static instances = []
+  /** @param {string} url @param {string[]} protocols */
+  constructor(url, protocols) {
+    this.url = url
+    this.protocols = protocols
+    FakeWebSocket.instances.push(this)
+  }
+  /** @type {Record<string, ((e: any) => void)[]>} */
+  listeners = {}
+  /** @type {Uint8Array[]} */
+  sent = []
+  readyState = 0
+  /** @param {string} type @param {(e: any) => void} fn */
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) }
+  /** @param {any} data */
+  send(data) { this.sent.push(data instanceof ArrayBuffer ? new Uint8Array(data) : data) }
+  close() {}
+  /** @param {string} type @param {any} event */
+  dispatch(type, event) { for (const fn of this.listeners[type] || []) fn(event) }
+  /** @param {any} data */
+  emit(data) { this.dispatch('message', { data }) }
+  open() { this.readyState = 1; this.dispatch('open', {}) }
+}
+
+const DISC_ACK = 4
+const DISC_JSON = 5
+const DISC_OPAQUE = 7
+const tick = () => new Promise((r) => setTimeout(r, 0))
+
+/** @param {number} disc @param {Uint8Array} payload */
+function frame(disc, payload) {
+  const out = new Uint8Array(6 + payload.length)
+  const v = new DataView(out.buffer)
+  v.setUint16(0, disc, true)
+  v.setUint32(2, payload.length, true)
+  out.set(payload, 6)
+  return out.buffer
+}
+const json = (/** @type {unknown} */ obj) => new TextEncoder().encode(JSON.stringify(obj))
+/**
+ * Minimal one-op v3 unit header for the transport's id parse.
+ * @param {number} replica @param {number} seq @param {number} [rank]
+ */
+function v3Body(replica, seq, rank = 1) {
+  const b = new Uint8Array(15)
+  b[0] = 0x52; b[1] = 2; b[2] = 0; b[3] = 0
+  const v = new DataView(b.buffer)
+  v.setUint16(4, replica, true)
+  v.setUint32(6, seq, true)
+  v.setUint32(10, rank, true)
+  b[14] = 1
+  return b
+}
+/** @param {number} replica @param {number} envSeq @param {Uint8Array} body */
+const envFrame = (replica, envSeq, body) => frame(DISC_OPAQUE, encodeEnvelope({ replica, envSeq, body }))
+
+const meta = (/** @type {Record<string, any>} */ o = {}) => ({
+  id: 's1', size: 3, format: 'v3', epoch: 0, engine_version: 'R3S1', created_at: '', floors: { '1': 5 }, ...o,
+})
+
+/** @param {{ list?: any[], blobs?: Record<string, number[]>, restored?: boolean }} snap */
+function stubSnapshotFetch({ list = [], blobs = {}, restored = true }) {
+  /** @type {Array<{url: string, method: string, body?: any}>} */
+  const calls = []
+  const fetchMock = vi.fn(async (/** @type {string} */ url, /** @type {any} */ init = {}) => {
+    calls.push({ url: String(url), method: init.method ?? 'GET', body: init.body })
+    if ((init.method ?? 'GET') === 'POST') return { ok: true, json: async () => meta({ id: 'new' }) }
+    if (String(url).endsWith('/snapshots')) return { ok: true, json: async () => list }
+    const id = String(url).split('/').pop()
+    const blob = blobs[id ?? '']
+    if (!blob) return { ok: false, status: 404 }
+    return { ok: true, arrayBuffer: async () => new Uint8Array(blob).buffer }
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return { calls, restored }
+}
+
+beforeEach(() => {
+  FakeWebSocket.instances = []
+  vi.clearAllMocks()
+  vi.stubGlobal('WebSocket', FakeWebSocket)
+  vi.mocked(cachedRows).mockResolvedValue([])
+  vi.mocked(maxEnvSeqPerReplica).mockResolvedValue({})
+})
+afterEach(() => vi.unstubAllGlobals())
+
+describe('v3 snapshot bootstrap', () => {
+  it('restores the newest compatible snapshot, skips cache replay, and connects with its floors as since', async () => {
+    const { calls } = stubSnapshotFetch({
+      list: [
+        meta({ id: 'old-ver', engine_version: 'OLD' }),
+        meta({ id: 's2', floors: { '1': 5, '2': 7 } }),
+      ],
+      blobs: { s2: [1, 2, 3] },
+    })
+    vi.mocked(cachedRows).mockResolvedValue([{ payload: new Uint8Array([9]), own: false, acked: true, format: 'v3', envReplica: 9, envSeq: 1 }])
+    vi.mocked(maxEnvSeqPerReplica).mockResolvedValue({ 9: 1 })
+    const restoreSnapshot = vi.fn(() => true)
+    const mergeOp = vi.fn(() => /** @type {'applied'} */ ('applied'))
+    const onReady = vi.fn()
+
+    const client = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp,
+      getToken: () => Promise.resolve('tok'),
+      format: 'v3',
+      replicaId: 4,
+      persist: true,
+      snapshot: () => new Uint8Array([1, 2, 3]),
+      restoreSnapshot,
+      onReady,
+    })
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    expect(restoreSnapshot).toHaveBeenCalledWith(new Uint8Array([1, 2, 3]))
+    expect(client.snapshotUsed()?.id).toBe('s2')
+    expect(mergeOp).not.toHaveBeenCalled() // cache replay skipped
+    const ws = FakeWebSocket.instances[0]
+    expect(ws.url).toContain('format=v3')
+    expect(ws.url).toContain(`since=${encodeURIComponent('{"1":5,"2":7}')}`)
+    expect(calls.some((c) => c.url.endsWith('/snapshots/s2'))).toBe(true)
+
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', epoch: 0, replicas: {} })))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await vi.waitFor(() => expect(onReady).toHaveBeenCalled())
+  })
+
+  it('falls back to cache replay when snapshot fetch/restore fails', async () => {
+    stubSnapshotFetch({ list: [meta({ id: 'bad' })] }) // blob missing -> 404
+    const cached = new Uint8Array([7, 7])
+    vi.mocked(cachedRows).mockResolvedValue([{ payload: cached, own: false, acked: true, format: 'v3', envReplica: 9, envSeq: 1 }])
+    vi.mocked(maxEnvSeqPerReplica).mockResolvedValue({ 9: 1 })
+    const restoreSnapshot = vi.fn(() => true)
+    const mergeOp = vi.fn(() => /** @type {'applied'} */ ('applied'))
+
+    const client = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp,
+      getToken: () => Promise.resolve('tok'),
+      format: 'v3',
+      replicaId: 4,
+      persist: true,
+      snapshot: () => new Uint8Array([1]),
+      restoreSnapshot,
+    })
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    expect(restoreSnapshot).not.toHaveBeenCalled()
+    expect(mergeOp).toHaveBeenCalledWith(cached)
+    expect(client.snapshotUsed()).toBeNull()
+    expect(FakeWebSocket.instances[0].url).toContain(`since=${encodeURIComponent('{"9":1}')}`)
+  })
+
+  it('tries older snapshots when a newer one fails to restore', async () => {
+    stubSnapshotFetch({
+      list: [meta({ id: 'bad-shape' }), meta({ id: 'good', floors: { '3': 2 } })],
+      blobs: { 'bad-shape': [0], good: [4, 5] },
+    })
+    const restoreSnapshot = vi
+      .fn()
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true)
+    const client = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp: () => 'applied',
+      getToken: () => Promise.resolve('tok'),
+      format: 'v3',
+      replicaId: 4,
+      persist: true,
+      restoreSnapshot,
+    })
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    expect(restoreSnapshot).toHaveBeenCalledTimes(2)
+    expect(client.snapshotUsed()?.id).toBe('good')
+    expect(FakeWebSocket.instances[0].url).toContain(`since=${encodeURIComponent('{"3":2}')}`)
+  })
+
+  it('saveSnapshot uploads the snapshot with contiguous durable floors', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (/** @type {string} */ url, /** @type {any} */ init = {}) => {
+      if ((init.method ?? 'GET') === 'GET' && String(url).endsWith('/snapshots')) return { ok: true, json: async () => [] }
+      return { ok: true, json: async () => meta({ id: 'new' }) }
+    }))
+    const snapBytes = new Uint8Array([1, 2, 3, 4])
+    const client = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp: () => 'applied',
+      getToken: () => Promise.resolve('tok'),
+      format: 'v3',
+      replicaId: 4,
+      persist: false,
+      snapshot: () => snapBytes,
+    })
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', epoch: 0, replicas: { '4': { floor: 1, next: 2 } } })))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await tick()
+
+    // Remote envelopes 1 then 3 (gap at 2): only the contiguous floor 1 counts.
+    ws.emit(envFrame(5, 1, v3Body(5, 1)))
+    ws.emit(envFrame(5, 3, v3Body(5, 3)))
+    await tick()
+    // Own op envSeq 2 is acked; it advances the own replica floor to 2.
+    const own = v3Body(4, 9)
+    client.send(own)
+    await tick()
+    ws.emit(frame(DISC_ACK, ackV0.encode([{ replica_id: 4, sequence: 2 }])))
+    await tick()
+
+    const uploaded = await client.saveSnapshot()
+    expect(uploaded?.id).toBe('new')
+    const post = /** @type {any} */ (await vi.mocked(fetch).mock.results.at(-1)?.value)
+    expect(post.ok).toBe(true)
+    const call = vi.mocked(fetch).mock.calls.find((c) => c[1]?.method === 'POST')
+    expect(String(call?.[0])).toContain('engine_version=R3S1')
+    expect(decodeURIComponent(String(call?.[0]))).toContain('floors={"4":2,"5":1}')
+    expect(call?.[1]?.body).toEqual(snapBytes)
+  })
+})

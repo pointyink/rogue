@@ -12,11 +12,15 @@ export function uploadSnapshot(opts: SnapshotOpts & {
 export function deleteSnapshot(opts: SnapshotOpts & {
     snapId: string;
 }): Promise<void>;
+/** Snapshot body format (snapshot_codec magic). Uploaded in `engine_version`
+ *  so clients only bootstrap from a snapshot they can decode. */
+export const SNAPSHOT_FORMAT: "R3S1";
 export type SnapshotOpts = {
     wsUrl: string;
     docId: string;
     getToken: () => Promise<string>;
     engineVersion?: string;
+    floors?: Record<string, number>;
 };
 export type SnapshotMeta = {
     id: string;
@@ -25,4 +29,5 @@ export type SnapshotMeta = {
     epoch: number;
     engine_version: string;
     created_at: string;
+    floors?: Record<string, number>;
 };

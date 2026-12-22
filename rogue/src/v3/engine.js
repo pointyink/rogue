@@ -282,6 +282,18 @@ export async function createEngine({ replica, capacity = 1 << 16, onError }) {
 
     /** Full-document snapshot as opaque bytes, or null on failure. */
     snapshot() {
+      // The growable snapshot buffer has no 8 MB/1 MB cap; fall back to the
+      // fixed out_buf only for an older module without the dynamic exports.
+      if (typeof exp.v3_snapshot_dyn === 'function') {
+        const rc = exp.v3_snapshot_dyn()
+        if (rc < 0) {
+          fail(rc)
+          return null
+        }
+        lastError = null
+        const ptr = exp.v3_snap_ptr()
+        return u8().slice(ptr, ptr + rc)
+      }
       const rc = exp.v3_snapshot()
       if (rc < 0) {
         fail(rc)
@@ -297,8 +309,17 @@ export async function createEngine({ replica, capacity = 1 << 16, onError }) {
      * @returns {boolean}
      */
     restore(bytes) {
-      writeIn(bytes)
-      const rc = exp.v3_restore(bytes.length)
+      let rc
+      if (typeof exp.v3_snap_reserve === 'function') {
+        const reserved = exp.v3_snap_reserve(bytes.length)
+        if (reserved !== 0) return fail(reserved)
+        // Fresh view: reserving can grow (and detach) linear memory.
+        u8().set(bytes, exp.v3_snap_ptr())
+        rc = exp.v3_restore_dyn(bytes.length)
+      } else {
+        writeIn(bytes)
+        rc = exp.v3_restore(bytes.length)
+      }
       if (rc < 0) return fail(rc)
       units.length = 0
       batchEvents = 0
@@ -313,8 +334,16 @@ export async function createEngine({ replica, capacity = 1 << 16, onError }) {
      * @returns {number | false}
      */
     loadHistory(payload) {
-      writeIn(payload)
-      const rc = exp.v3_load_history(payload.length)
+      let rc
+      if (typeof exp.v3_snap_reserve === 'function') {
+        const reserved = exp.v3_snap_reserve(payload.length)
+        if (reserved !== 0) return fail(reserved)
+        u8().set(payload, exp.v3_snap_ptr())
+        rc = exp.v3_load_history_dyn(payload.length)
+      } else {
+        writeIn(payload)
+        rc = exp.v3_load_history(payload.length)
+      }
       if (rc < 0) return fail(rc)
       lastError = null
       return rc

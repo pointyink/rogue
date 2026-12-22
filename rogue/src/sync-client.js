@@ -31,6 +31,7 @@ import {
 import { appendSince } from './checkpoint.js'
 import { encodeEnvelope, decodeEnvelope, parseAddress } from './v3/envelope.js'
 import { readUnitHeader } from './v3/frame.js'
+import { listSnapshots, fetchSnapshot, uploadSnapshot, SNAPSHOT_FORMAT } from './v3/snapshots.js'
 import * as ackV0 from '@pointyink/serde/ack_v0'
 import * as nodeIdV0 from '@pointyink/serde/node_id_v0'
 import * as opaqueEnvelopeV0 from '@pointyink/serde/opaque_envelope_v0'
@@ -134,6 +135,8 @@ function frameVariable(disc, payload) {
  *   format?: 'v2' | 'v3',
  *   replicaId?: number,
  *   persist?: boolean,
+ *   snapshot?: () => Uint8Array | null,
+ *   restoreSnapshot?: (bytes: Uint8Array) => boolean,
  * }} SyncClientOptions
  *
  * @typedef {{
@@ -144,6 +147,8 @@ function frameVariable(disc, payload) {
  *   destroy: () => void,
  *   isReady: () => boolean,
  *   pendingCount: () => Promise<number>,
+ *   saveSnapshot: () => Promise<import('./v3/snapshots.js').SnapshotMeta | null>,
+ *   snapshotUsed: () => import('./v3/snapshots.js').SnapshotMeta | null,
  * }} SyncClient
  */
 
@@ -155,7 +160,7 @@ const WS_PROTOCOL = 'rogue.jwt'
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format = 'v2', replicaId, persist = true }) {
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format = 'v2', replicaId, persist = true, snapshot, restoreSnapshot }) {
   const isV3 = format === 'v3'
   if (isV3 && !Number.isInteger(replicaId)) throw new Error('v3 sync-client requires replicaId')
   /** @param {Uint8Array} payload @returns {string | null} */
@@ -216,6 +221,81 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   let sawSyncState = false
   /** @type {Map<string, string>} envelope address "rep:envSeq" -> inner group id */
   const addrToInner = new Map()
+
+  // Snapshot horizon: contiguous durable outer-envelope floors per replica
+  // (only envelopes whose op is actually in this engine's state). A snapshot's
+  // `floors` tells a restoring client which tail the snapshot covers; it is
+  // built from this map, never from `envSeen` maxima (which may skip a hole).
+  /** @type {Record<string, number>} */
+  const envFloor = {}
+  /** @type {Map<string, Set<number>>} */
+  const envAhead = new Map()
+  /** @type {import('./v3/snapshots.js').SnapshotMeta | null} */
+  let snapshotUsed = null
+  /** @type {any} */
+  let lastSyncState = null
+
+  /** @param {string} rep */
+  function advanceEnvFloor(rep) {
+    const ahead = envAhead.get(rep)
+    let f = envFloor[rep] ?? 0
+    while (ahead && ahead.has(f + 1)) {
+      ahead.delete(f + 1)
+      f++
+    }
+    if (f !== (envFloor[rep] ?? 0)) envFloor[rep] = f
+  }
+
+  /** @param {number} rep @param {number} seq */
+  function noteDurableEnv(rep, seq) {
+    if (!Number.isInteger(rep) || !Number.isInteger(seq) || rep <= 0 || seq <= 0) return
+    const key = String(rep)
+    if (seq <= (envFloor[key] ?? 0)) return
+    let ahead = envAhead.get(key)
+    if (!ahead) {
+      ahead = new Set()
+      envAhead.set(key, ahead)
+    }
+    ahead.add(seq)
+    advanceEnvFloor(key)
+  }
+
+  /** @returns {Record<string, number>} */
+  function snapshotFloors() {
+    /** @type {Record<string, number>} */
+    const out = {}
+    for (const [rep, seq] of Object.entries(envFloor)) {
+      if (Number.isInteger(seq) && seq > 0) out[rep] = seq
+    }
+    return out
+  }
+
+  /** @param {unknown} raw @returns {Record<string, number> | null} */
+  function parseFloors(raw) {
+    let obj = raw
+    if (typeof raw === 'string') {
+      try {
+        obj = JSON.parse(raw)
+      } catch {
+        return null
+      }
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
+    /** @type {Record<string, number>} */
+    const out = {}
+    for (const [k, v] of Object.entries(/** @type {Record<string, unknown>} */ (obj))) {
+      if (!/^[1-9][0-9]{0,4}$/.test(k) || !Number.isInteger(v) || /** @type {number} */ (v) < 0) return null
+      out[k] = /** @type {number} */ (v)
+    }
+    return out
+  }
+
+  /** @param {Record<string, number>} floors */
+  function seedFloors(floors) {
+    for (const k of Object.keys(envFloor)) delete envFloor[k]
+    envAhead.clear()
+    for (const [k, v] of Object.entries(floors)) envFloor[k] = v
+  }
 
   /**
    * Record that an op is now cached, so `since` need not ask for it again.
@@ -480,13 +560,19 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         })
         .catch((err) => console.error('[sync-client] cache write failed:', err))
     }
+    if (isV3 && env && outcome === 'applied') {
+      if (typeof env.envReplica === 'number' && typeof env.envSeq === 'number') {
+        noteDurableEnv(env.envReplica, env.envSeq)
+      }
+    }
+    return outcome
   }
 
   /** Merge an op and append it to the doc cache (remote/WS path).
    *  @param {Uint8Array} payload
    *  @param {{ envReplica?: number, envSeq?: number, wireBytes?: number }} [env] */
   function mergeOpTracked(payload, env) {
-    mergeAndAccount(payload, true, env)
+    return mergeAndAccount(payload, true, env)
   }
 
   /** @param {SyncStatus} s */
@@ -586,7 +672,12 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
           }
           const rep = String(env.replica)
           if (env.envSeq > (envSeen[rep] ?? 0)) envSeen[rep] = env.envSeq
-          mergeOpTracked(env.body, { envReplica: env.replica, envSeq: env.envSeq, wireBytes: payload.byteLength })
+          const outcome = mergeOpTracked(env.body, {
+            envReplica: env.replica,
+            envSeq: env.envSeq,
+            wireBytes: payload.byteLength,
+          })
+          if (outcome === 'applied') noteDurableEnv(env.replica, env.envSeq)
         } catch (err) {
           // A bad/out-of-order op: skip it — the cache row was not written, so
           // it's re-fetched on the next sync.
@@ -608,6 +699,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
               const inner = addrToInner.get(addr)
               if (!inner) continue
               addrToInner.delete(addr)
+              if (g.replica_id === replicaId) noteDurableEnv(g.replica_id, g.sequence)
               innerIds.push(inner)
               const p = parseAddress(inner)
               if (p) marks.push({ replica: p.replica, seq: p.seq })
@@ -654,6 +746,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
               return
             }
             sawSyncState = true
+            lastSyncState = msg
             const own = msg.replicas?.[String(replicaId)]
             const next = own && typeof own.next === 'number' && own.next > 0 ? own.next : 1
             ownNextEnv = next
@@ -703,6 +796,19 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
               incomplete.clear()
               repairAttempts.clear()
               saveRepairState()
+            }
+            // Every durable envelope at connect time is now applied (or was
+            // rejected/parked: failedThisSync blocks claiming a parked hole).
+            // sync_state floors are the authoritative durable cursor; merging
+            // them keeps snapshot horizons useful even when this page loaded
+            // from local cache and the tail was empty.
+            if (isV3 && !failedThisSync && lastSyncState?.replicas) {
+              for (const [rep, st] of Object.entries(lastSyncState.replicas)) {
+                const floor = /** @type {{ floor?: unknown }} */ (st)?.floor
+                if (typeof floor === 'number' && floor > 0) {
+                  envFloor[rep] = Math.max(envFloor[rep] ?? 0, floor)
+                }
+              }
             }
             // Replay pending ops, then mark ready + notify. The consumer
             // uses onReady to do its single first render and re-enable
@@ -791,6 +897,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     ready = false
     failedThisSync = false
     sawSyncState = false
+    lastSyncState = null
 
     // Fetch a fresh token every connect, so an expired token is transparently
     // refreshed on reconnect (the server closes the socket once `exp` passes).
@@ -920,6 +1027,75 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   }
 
   /**
+   * Try to bootstrap from the newest snapshot this client can decode. Returns
+   * true when the engine was restored (caller skips cache replay and connects
+   * with `since` = the snapshot floors); false falls back to the existing
+   * cache-replay path. Each candidate is tried newest-first, so a corrupt or
+   * incompatible snapshot never blocks a load.
+   * @returns {Promise<boolean>}
+   */
+  async function restoreFromSnapshot() {
+    if (!isV3 || typeof restoreSnapshot !== 'function') return false
+    // Ephemeral rooms have no sync.docs row / snapshot table; don't probe REST.
+    if (docId.startsWith('demo_') || docId.startsWith('file_')) return false
+    let list
+    try {
+      list = await listSnapshots({ wsUrl, docId, getToken })
+    } catch (err) {
+      console.warn('[sync-client] snapshot list failed:', err)
+      return false
+    }
+    if (!Array.isArray(list)) return false
+    // Newest first regardless of server ordering; the server already sorts, so
+    // this is a stable no-op there and a guard everywhere else.
+    const candidates = list
+      .filter((m) => m && m.format === 'v3' && m.engine_version === SNAPSHOT_FORMAT && m.id)
+      .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0))
+    for (const meta of candidates) {
+      const floors = parseFloors(meta.floors)
+      if (!floors) continue
+      let bytes
+      try {
+        bytes = await fetchSnapshot({ wsUrl, docId, getToken, snapId: meta.id })
+      } catch (err) {
+        console.warn('[sync-client] snapshot fetch failed:', meta.id, err)
+        continue
+      }
+      if (!bytes || bytes.byteLength === 0) continue
+      if (!restoreSnapshot(bytes)) {
+        console.warn('[sync-client] snapshot restore rejected:', meta.id)
+        continue
+      }
+      snapshotUsed = meta
+      seedFloors(floors)
+      for (const k of Object.keys(envSeen)) delete envSeen[k]
+      Object.assign(envSeen, floors)
+      incomplete.clear()
+      repairAttempts.clear()
+      saveRepairState()
+      return true
+    }
+    return false
+  }
+
+  /** Create and upload a snapshot of the current document with its durable
+   *  envelope floors. Returns the stored metadata, or null when unsupported. */
+  async function saveSnapshot() {
+    if (!isV3 || typeof snapshot !== 'function') return null
+    if (docId.startsWith('demo_') || docId.startsWith('file_')) return null
+    const bytes = snapshot()
+    if (!bytes || bytes.byteLength === 0) return null
+    return uploadSnapshot({
+      wsUrl,
+      docId,
+      getToken,
+      engineVersion: SNAPSHOT_FORMAT,
+      floors: snapshotFloors(),
+      bytes,
+    })
+  }
+
+  /**
    * Replay the cached op log into the (fresh) CRDT once on init, before the
    * first connect. This warms the doc from cache — the editor renders
    * immediately, offline or while the WS is still dialing — and rebuilds
@@ -928,19 +1104,26 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    */
   async function bootstrap() {
     setStatus('connecting')
+    // Snapshot bootstrap first: a v3 client with a restore callback tries the
+    // newest compatible snapshot, then connects with `since` = its floors so
+    // only the tail streams. A failure falls back to the cache-replay path.
+    const fromSnapshot = await restoreFromSnapshot()
     if (!persist) {
       connect()
       return
     }
-    // What we already have, per replica, before `connect` asks for the rest.
-    try {
-      if (isV3) Object.assign(envSeen, await maxEnvSeqPerReplica(docId))
-      else Object.assign(maxSeen, await maxSeqPerReplica(docId))
-    } catch (err) {
-      console.error('[sync-client] floor load failed:', err)
+    if (!fromSnapshot) {
+      // What we already have, per replica, before `connect` asks for the rest.
+      try {
+        if (isV3) Object.assign(envSeen, await maxEnvSeqPerReplica(docId))
+        else Object.assign(maxSeen, await maxSeqPerReplica(docId))
+      } catch (err) {
+        console.error('[sync-client] floor load failed:', err)
+      }
     }
     try {
-      const cached = (await cachedRows(docId)).map((r) => r.payload)
+      const rows = fromSnapshot ? [] : await cachedRows(docId)
+      const cached = rows.map((r) => r.payload)
       if (cached.length > 0) {
         let cacheBytes = 0
         for (const payload of cached) {
@@ -954,12 +1137,19 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         onSyncStart?.(cacheBytes)
       }
       let replayed = 0
-      for (const payload of cached) {
+      for (let i = 0; i < cached.length; i++) {
         if (destroyed) return
+        const payload = cached[i]
+        const row = rows[i]
         try {
           // The op is already in the cache, so replay skips re-caching
           // (mergeAndAccount(cache=false)).
-          mergeAndAccount(payload, false)
+          const outcome = mergeAndAccount(payload, false)
+          const envReplica = row?.envReplica
+          const envSeq = row?.envSeq
+          if (isV3 && outcome === 'applied' && typeof envReplica === 'number' && typeof envSeq === 'number') {
+            noteDurableEnv(envReplica, envSeq)
+          }
         } catch (err) {
           console.error('[sync-client] cache replay failed:', err)
         }
@@ -1021,5 +1211,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     /** Unacked local ops still queued for the server. Async: it counts in
      *  IndexedDB, so it stays correct across reloads and reconnects. */
     pendingCount: () => pendingCountOp(docId),
+    saveSnapshot,
+    snapshotUsed: () => snapshotUsed,
   }
 }
