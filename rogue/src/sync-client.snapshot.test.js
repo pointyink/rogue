@@ -207,6 +207,34 @@ describe('v3 snapshot bootstrap', () => {
     expect(FakeWebSocket.instances[0].url).toContain(`since=${encodeURIComponent('{"3":2}')}`)
   })
 
+  it('skips a snapshot with malformed floors and bootstraps from the next one', async () => {
+    stubSnapshotFetch({
+      list: [
+        meta({ id: 'bad-floors', floors: { '0': 1 } }),
+        meta({ id: 'bad-type', floors: 'nope' }),
+        meta({ id: 'good', floors: { '2': 4 } }),
+      ],
+      blobs: { 'bad-floors': [1], 'bad-type': [1], good: [9] },
+    })
+    const restoreSnapshot = vi.fn(() => true)
+    const client = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp: () => 'applied',
+      getToken: () => Promise.resolve('tok'),
+      format: 'v3',
+      replicaId: 4,
+      persist: true,
+      restoreSnapshot,
+    })
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    // Malformed floors never reach the engine; the next candidate restores.
+    expect(restoreSnapshot).toHaveBeenCalledWith(new Uint8Array([9]))
+    expect(client.snapshotUsed()?.id).toBe('good')
+    expect(FakeWebSocket.instances[0].url).toContain(`since=${encodeURIComponent('{"2":4}')}`)
+  })
+
   it('saveSnapshot uploads the snapshot with contiguous durable floors', async () => {
     vi.stubGlobal('fetch', vi.fn(async (/** @type {string} */ url, /** @type {any} */ init = {}) => {
       if ((init.method ?? 'GET') === 'GET' && String(url).endsWith('/snapshots')) return { ok: true, json: async () => [] }
