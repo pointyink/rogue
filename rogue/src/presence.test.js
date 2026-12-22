@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, it, expect, afterEach } from 'vitest'
-import { createPresence } from './presence.js'
+import { createPresence, SEND_DEBOUNCE_MS } from './presence.js'
 
 /** A presence controller over a two-character fake document. */
 function harness() {
@@ -68,6 +68,19 @@ describe('presence', () => {
 
     const peer = seen.at(-1)[0]
     expect(peer.range.startOffset).toBe(2) // end of the two-character line
+  })
+
+  it('cancels a pending cursor send on pagehide so the caret does not reappear', async () => {
+    const { presence, sent } = harness()
+    presence.subscribe(() => {})
+    // A keystroke schedules a debounced cursor send...
+    document.dispatchEvent(new Event('selectionchange'))
+    // ...then the tab hides before the debounce fires.
+    window.dispatchEvent(new Event('pagehide'))
+    await new Promise((r) => setTimeout(r, SEND_DEBOUNCE_MS + 40))
+    expect(sent.at(-1)).toEqual({ visible: false })
+    expect(sent.some((p) => p.visible === true)).toBe(false)
+    presence.destroy()
   })
 
   it('drops a peer that says it is not visible', () => {
