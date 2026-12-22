@@ -21,7 +21,6 @@ export const SNAPSHOT_FORMAT = 'R3S1'
  *   id: string,
  *   size: number,
  *   format: string,
- *   epoch: number,
  *   engine_version: string,
  *   created_at: string,
  *   floors?: Record<string, number>,

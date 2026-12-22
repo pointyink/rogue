@@ -4,6 +4,7 @@ import { createSyncClient } from './sync-client.js'
 import { encodeEnvelope } from './v3/envelope.js'
 import * as ackV0 from '@pointyink/serde/ack_v0'
 import { cachedRows, maxEnvSeqPerReplica } from './doc-cache.js'
+import { enqueue, pendingFor } from './oplog.js'
 
 // In-memory outbox standing in for the IndexedDB oplog, so the tests can see
 // the persisted env_seq and what a reload/resend actually sends.
@@ -115,7 +116,7 @@ function v3Body(replica, seq, rank = 1) {
 const envFrame = (replica, envSeq, body) => frame(DISC_OPAQUE, encodeEnvelope({ replica, envSeq, body }))
 
 const meta = (/** @type {Record<string, any>} */ o = {}) => ({
-  id: 's1', size: 3, format: 'v3', epoch: 0, engine_version: 'R3S1', created_at: '', floors: { '1': 5 }, ...o,
+  id: 's1', size: 3, format: 'v3', engine_version: 'R3S1', created_at: '', floors: { '1': 5 }, ...o,
 })
 
 /** @param {{ list?: any[], blobs?: Record<string, number[]>, restored?: boolean }} snap */
@@ -391,6 +392,83 @@ describe('v3 snapshot bootstrap', () => {
     // The rows now own their seqs (persisted before the frames went out).
     expect(outbox.rows.get(outbox.key('doc-v3', '4:1'))?.envSeq).toBe(1)
     expect(outbox.rows.get(outbox.key('doc-v3', '4:2'))?.envSeq).toBe(2)
+  })
+
+  it('a send during the outbox replay queues behind it, keeping envelope order', async () => {
+    // The user keeps typing while the queued outbox replays. The new op must
+    // not take an env_seq ahead of the older queued op (envelope order has to
+    // match inner order or receivers reject the stream as OutOfOrder).
+    const gate = /** @type {{ resolve: () => void }} */ ({ resolve: () => {} })
+    const blocked = new Promise((r) => {
+      gate.resolve = () => r(undefined)
+    })
+    vi.mocked(pendingFor).mockReturnValueOnce(
+      blocked.then(() => [{ docId: 'doc-v3', id: '4:1', payload: v3Body(4, 1, 1), ts: 1 }]),
+    )
+    const c = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp: () => /** @type {'applied'} */ ('applied'),
+      getToken: () => Promise.resolve('tok'),
+      format: /** @type {'v3'} */ ('v3'),
+      replicaId: 4,
+      persist: false,
+    })
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', replicas: { '4': { floor: 0, next: 1 } } })))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await tick() // the replay is now awaiting the outbox read
+
+    c.send(v3Body(4, 2, 2)) // newer local edit, inner seq 2
+    await tick()
+    // Nothing leaves while the older op is still queued.
+    expect(ws.sent).toHaveLength(0)
+
+    gate.resolve()
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(2))
+    /** @param {Uint8Array} f */
+    const envSeqOf = (f) => new DataView(f.buffer, f.byteOffset + 6 + 8, 4).getUint32(0, true)
+    /** @param {Uint8Array} f */
+    const bodyOf = (f) => f.subarray(6 + 12)
+    expect(envSeqOf(ws.sent[0])).toBe(1)
+    expect(bodyOf(ws.sent[0])).toEqual(v3Body(4, 1, 1)) // older op first
+    expect(envSeqOf(ws.sent[1])).toBe(2)
+    expect(bodyOf(ws.sent[1])).toEqual(v3Body(4, 2, 2))
+  })
+
+  it('does not consume an env_seq when the outbox write fails', async () => {
+    const c = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp: () => /** @type {'applied'} */ ('applied'),
+      getToken: () => Promise.resolve('tok'),
+      format: /** @type {'v3'} */ ('v3'),
+      replicaId: 4,
+      persist: false,
+    })
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', replicas: { '4': { floor: 0, next: 1 } } })))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await tick()
+
+    vi.mocked(enqueue).mockRejectedValueOnce(new Error('quota exceeded'))
+    c.send(v3Body(4, 1, 1))
+    await vi.waitFor(() => expect(vi.mocked(enqueue)).toHaveBeenCalledTimes(1))
+    c.send(v3Body(4, 2, 2))
+    await vi.waitFor(() => expect(vi.mocked(enqueue)).toHaveBeenCalledTimes(2))
+    await tick()
+
+    // The failed op consumed no seq and nothing was sent; the next edit queues
+    // behind the lost one instead of jumping to seq 1.
+    expect(ws.sent).toHaveLength(0)
+    expect(vi.mocked(enqueue).mock.calls[0].slice(3)).toEqual([{ envSeq: 1 }])
+    expect(vi.mocked(enqueue).mock.calls[1]).toEqual(['doc-v3', '4:2', expect.any(Uint8Array)])
+    expect(outbox.rows.size).toBe(1)
+    expect([...outbox.rows.values()][0].envSeq).toBeUndefined()
   })
 
   it('saveSnapshot uploads the snapshot with contiguous durable floors', async () => {

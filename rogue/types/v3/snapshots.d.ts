@@ -26,7 +26,6 @@ export type SnapshotMeta = {
     id: string;
     size: number;
     format: string;
-    epoch: number;
     engine_version: string;
     created_at: string;
     floors?: Record<string, number>;
