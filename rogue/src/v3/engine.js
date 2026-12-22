@@ -280,6 +280,23 @@ export async function createEngine({ replica, capacity = 1 << 16, onError }) {
       return -1
     },
 
+    /** Fold a rejected payload as a bookkeeping-only ghost: its event ids and
+     *  ranks stay in the fold (deps, canonical order) with no content applied
+     *  and no render/validation. Returns true on success (including a
+     *  redelivery, where the engine reports 0 events). @param {Uint8Array} payload */
+    skip(payload) {
+      if (typeof exp.v3_skip !== 'function') return false
+      writeIn(payload)
+      const rc = exp.v3_skip(payload.length)
+      if (rc < 0) {
+        lastError = errorOf(rc)
+        return false
+      }
+      lastError = null
+      units.push(rc)
+      return true
+    },
+
     /** Full-document snapshot as opaque bytes, or null on failure. */
     snapshot() {
       // The growable snapshot buffer has no 8 MB/1 MB cap; fall back to the

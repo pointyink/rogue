@@ -162,6 +162,7 @@ export function nodeSpan(rope: NonNullable<ReturnType<typeof buildRope>>, node: 
 /**
  * @typedef {{
  *   mergeOp: (payload: Uint8Array) => ApplyOutcome,
+ *   skipOp: (payload: Uint8Array) => ApplyOutcome,
  *   undo: () => void,
  *   redo: () => void,
  *   beginLoad: () => void,
@@ -419,6 +420,7 @@ export type NodeStats = {
 export type ApplyOutcome = "applied" | "parked" | "rejected" | "deferred";
 export type RogueNode = {
     mergeOp: (payload: Uint8Array) => ApplyOutcome;
+    skipOp: (payload: Uint8Array) => ApplyOutcome;
     undo: () => void;
     redo: () => void;
     beginLoad: () => void;

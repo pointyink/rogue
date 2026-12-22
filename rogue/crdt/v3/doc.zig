@@ -137,7 +137,7 @@ pub const VisUndo = struct {
 /// One snapshot-origin event loaded on demand (from the server/op log) so a
 /// unified `unapply` can cross the snapshot boundary. We store only what
 /// unapplying the event needs; the op payload itself stays in the log.
-pub const HistoryKind = enum(u8) { insert = 0, hide = 1, show = 2 };
+pub const HistoryKind = enum(u8) { insert = 0, hide = 1, show = 2, skip = 3 };
 
 pub const BaseEvent = struct {
     id: EventId,
@@ -209,7 +209,29 @@ pub const VisRec = struct {
     /// Number of removed frontier heads at the tail of `Doc.removed_pool`.
     removed_len: u8 = 0,
 };
-pub const Applied = union(enum) { insert: InsertRec, vis: VisRec };
+/// A rejected unit folded as a bookkeeping-only ghost: no content, but its
+/// event id/rank stay in the fold (deps and the canonical order still see it).
+pub const SkipRec = struct {
+    id: EventId,
+    rank: u32,
+    /// Number of removed frontier heads at the tail of `Doc.removed_pool`.
+    removed_len: u8 = 0,
+};
+pub const Applied = union(enum) { insert: InsertRec, vis: VisRec, skip: SkipRec };
+
+/// One skipped (rejected) event the fold has seen: its identity, rank and the
+/// deps it displaced (indices into `Doc.skip_deps`). Kept in application order
+/// and carried by snapshots so a restored fold still answers dep/order checks
+/// for the skipped events and can replay them into a history simulation.
+pub const SkipEv = struct {
+    id: EventId,
+    rank: u32,
+    deps_start: u32 = 0,
+    deps_len: u8 = 0,
+    /// Char count for a skipped insert run (0 for hide/show). Ops anchored to
+    /// or targeting these chars are rejected transitively.
+    text_len: u32 = 0,
+};
 
 fn nextPow2(n: u32) u32 {
     var p: u32 = 16;
@@ -341,6 +363,16 @@ pub const Snapshot = struct {
     hist_seq: []u32 = &.{},
     hist_rank: []u32 = &.{},
     hist_vis: []u8 = &.{},
+    // Rejected units folded as ghosts: their ids/ranks and the deps each
+    // displaced (`skip_off` is a CSR into the deps arrays). They carry no
+    // content; a restored fold needs them for dep/ordering checks and history.
+    skip_replica: []u16 = &.{},
+    skip_seq: []u32 = &.{},
+    skip_rank: []u32 = &.{},
+    skip_len: []u32 = &.{},
+    skip_off: []u32 = &.{},
+    skip_deps_replica: []u16 = &.{},
+    skip_deps_seq: []u32 = &.{},
 
     pub fn deinit(self: *Snapshot) void {
         const a = self.allocator;
@@ -355,6 +387,38 @@ pub const Snapshot = struct {
         if (self.hist_seq.len > 0) a.free(self.hist_seq);
         if (self.hist_rank.len > 0) a.free(self.hist_rank);
         if (self.hist_vis.len > 0) a.free(self.hist_vis);
+        if (self.skip_replica.len > 0) {
+            a.free(self.skip_replica);
+            a.free(self.skip_seq);
+            a.free(self.skip_rank);
+            a.free(self.skip_len);
+        }
+        if (self.skip_off.len > 0) a.free(self.skip_off);
+        if (self.skip_deps_replica.len > 0) {
+            a.free(self.skip_deps_replica);
+            a.free(self.skip_deps_seq);
+        }
+    }
+
+    fn skipShapeOk(self: *const Snapshot) bool {
+        if (self.skip_off.len == 0) {
+            // Hand-built snapshots omit the section entirely.
+            return self.skip_replica.len == 0 and self.skip_seq.len == 0 and
+                self.skip_rank.len == 0 and self.skip_len.len == 0 and
+                self.skip_deps_replica.len == 0 and self.skip_deps_seq.len == 0;
+        }
+        const n = self.skip_replica.len;
+        if (self.skip_seq.len != n or self.skip_rank.len != n or self.skip_len.len != n) return false;
+        if (self.skip_off.len != n + 1) return false;
+        if (self.skip_deps_replica.len != self.skip_deps_seq.len) return false;
+        const deps = self.skip_deps_replica.len;
+        if (self.skip_off[0] != 0) return false;
+        var i: usize = 0;
+        while (i <= n) : (i += 1) {
+            if (self.skip_off[i] > deps) return false;
+            if (i > 0 and self.skip_off[i] < self.skip_off[i - 1]) return false;
+        }
+        return self.skip_off[n] == deps;
     }
 
     fn historyShapeOk(self: *const Snapshot) bool {
@@ -449,6 +513,11 @@ pub const Doc = struct {
     /// Stack of frontier heads removed by the applied ops, in application order.
     /// Each applied record names a suffix of this (`removed_len`).
     removed_pool: std.ArrayListUnmanaged(EventId),
+    /// Skipped (rejected) events in application order, with their displaced
+    /// deps in `skip_deps`. Popped in reverse by `unapplySkip`; serialized in
+    /// snapshots so a restored fold knows every ghost event.
+    skips: std.ArrayListUnmanaged(SkipEv) = .empty,
+    skip_deps: std.ArrayListUnmanaged(EventId) = .empty,
     /// Snapshot-origin events loaded on demand for cross-snapshot `unapply`.
     /// `history_loaded` starts true for a fresh/empty doc; a restored non-empty
     /// snapshot starts false and needs `loadHistory(ops)` (fetched from the
@@ -503,6 +572,8 @@ pub const Doc = struct {
             .treap = treap,
             .applied_log = .empty,
             .removed_pool = .empty,
+            .skips = .empty,
+            .skip_deps = .empty,
         };
     }
 
@@ -530,11 +601,14 @@ pub const Doc = struct {
             switch (rec) {
                 .insert => {},
                 .vis => |v| a.free(v.undo),
+                .skip => {},
             }
         }
         self.applied_log.deinit(a);
         self.unit_ends.deinit(a);
         self.removed_pool.deinit(a);
+        self.skips.deinit(a);
+        self.skip_deps.deinit(a);
     }
 
     // ── dense id index ─────────────────────────────────────────────────────
@@ -1124,7 +1198,18 @@ pub const Doc = struct {
         var applied: u32 = 0;
         var next_seq = self.next_seq;
         for (multi.ops) |*op| {
-            const did = self.applyOne(op) catch |err| {
+            const did = self.applyOne(op) catch |err| blk: {
+                if (err == error.SkippedDependency) {
+                    // This op anchors to or targets content a rejected unit
+                    // would have added: fold it as a ghost too, so the
+                    // rejection is closed under dependency and the fold stays
+                    // in canonical order.
+                    break :blk self.skipOne(op) catch |skip_err| {
+                        const rolled = self.unapply(applied) catch 0;
+                        std.debug.assert(rolled == applied);
+                        return skip_err;
+                    };
+                }
                 const rolled = self.unapply(applied) catch 0;
                 std.debug.assert(rolled == applied);
                 return err;
@@ -1235,11 +1320,178 @@ pub const Doc = struct {
         return true;
     }
 
+    /// Fold a unit the validator rejected as a bookkeeping-only ghost: every
+    /// op is recorded as applied (its event id/rank enter the dense index and
+    /// the event graph) but no text, visibility or history is written, so the
+    /// document value is unchanged. The unit's deps must already be applied and
+    /// the unit must be in canonical order, exactly as `apply` requires: later
+    /// events may depend on a skipped one, and a later event from the same
+    /// replica must still see it as the previous seq.
+    ///
+    /// At-least-once delivery: a unit whose ops are already applied (or already
+    /// skipped) is a no-op returning 0. On any error nothing is skipped.
+    pub fn skipUnit(self: *Doc, multi: MultiOp) !u32 {
+        try validateUnitShape(multi.ops);
+        try self.unit_ends.ensureUnusedCapacity(self.allocator, 1);
+        if (self.isApplied(multi.id()) and self.isApplied(multi.ops[multi.ops.len - 1].id())) return 0;
+        var skipped: u32 = 0;
+        var next_seq = self.next_seq;
+        for (multi.ops) |*op| {
+            const did = self.skipOne(op) catch |err| {
+                const rolled = self.unapply(skipped) catch 0;
+                std.debug.assert(rolled == skipped);
+                return err;
+            };
+            if (!did) continue;
+            skipped += 1;
+            if (op.id().replica == self.replica) {
+                const last: u64 = switch (op.*) {
+                    .insert => |o| @as(u64, op.id().seq) + o.text.len - 1,
+                    else => op.id().seq,
+                };
+                next_seq = @max(next_seq, @as(u32, @intCast(last + 1)));
+            }
+        }
+        self.next_seq = next_seq;
+        if (skipped > 0) self.unit_ends.appendAssumeCapacity(@intCast(self.applied_log.items.len));
+        return skipped;
+    }
+
+    /// Is (replica, seq) a character of a skipped insert run? Ops anchored to
+    /// or targeting such a char are rejected transitively: the content they
+    /// reference does not exist in this fold.
+    fn isSkippedChar(self: *const Doc, replica: u16, seq: u32) bool {
+        var i: usize = self.skips.items.len;
+        while (i > 0) {
+            i -= 1;
+            const ev = self.skips.items[i];
+            if (ev.text_len == 0 or ev.id.replica != replica) continue;
+            if (seq >= ev.id.seq and @as(u64, seq) < @as(u64, ev.id.seq) + ev.text_len) return true;
+        }
+        return false;
+    }
+
+    fn skipOne(self: *Doc, op: *const Op) !bool {
+        if (self.isApplied(op.id())) return false;
+        for (op.deps()) |dep| {
+            if (!self.isApplied(dep)) return error.MissingDep;
+        }
+        const op_id = op.id();
+        const op_rank = op.rank();
+        if (self.last_key_rank != 0) {
+            const ord = keyCompare(
+                op_rank,
+                op_id.replica,
+                op_id.seq,
+                self.last_key_rank,
+                self.last_key_replica,
+                self.last_key_seq,
+            );
+            if (ord != .gt) return error.OutOfOrder;
+        }
+        const deps = op.deps();
+        var removed_buf: [MAX_DEPS]EventId = undefined;
+        var removed_len: u8 = 0;
+        for (deps) |dep| {
+            if (!self.frontierContains(dep.key())) continue;
+            var dup = false;
+            for (removed_buf[0..removed_len]) |seen| {
+                if (seen.key() == dep.key()) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            removed_buf[removed_len] = dep;
+            removed_len += 1;
+        }
+        if (@as(usize, self.frontier_len) - removed_len + 1 > MAX_DEPS) return error.TooManyDeps;
+        const op_last_seq: u64 = switch (op.*) {
+            .insert => |o| @as(u64, op_id.seq) + o.text.len - 1,
+            .hide, .show => op_id.seq,
+        };
+        if (op_last_seq > std.math.maxInt(u32)) return error.OutOfRange;
+        if (op_id.replica == self.replica and op_last_seq >= std.math.maxInt(u32)) return error.OutOfRange;
+        // Reserve everything before mutating: an allocation failure must not
+        // leave a half-skipped event.
+        try self.removed_pool.ensureUnusedCapacity(self.allocator, removed_len);
+        try self.applied_log.ensureUnusedCapacity(self.allocator, 1);
+        try self.skips.ensureUnusedCapacity(self.allocator, 1);
+        try self.skip_deps.ensureUnusedCapacity(self.allocator, deps.len);
+        const op_slab = try self.ensureSeq(op_id.replica, @intCast(op_last_seq));
+        self.skip_deps.appendSliceAssumeCapacity(deps);
+        self.skips.appendAssumeCapacity(.{
+            .id = op_id,
+            .rank = op_rank,
+            .deps_start = @intCast(self.skip_deps.items.len - deps.len),
+            .deps_len = @intCast(deps.len),
+            .text_len = switch (op.*) {
+                .insert => |o| @intCast(o.text.len),
+                .hide, .show => 0,
+            },
+        });
+        self.removed_pool.appendSliceAssumeCapacity(removed_buf[0..removed_len]);
+        self.applied_log.appendAssumeCapacity(.{ .skip = .{
+            .id = op_id,
+            .rank = op_rank,
+            .removed_len = removed_len,
+        } });
+        self.recordRank(op_slab, op_id.seq, op_rank);
+        self.max_rank = @max(self.max_rank, op_rank);
+        for (removed_buf[0..removed_len]) |dep| _ = self.frontierRemove(dep.key());
+        try self.frontierPut(.{
+            .replica = op_id.replica,
+            .seq = op_id.seq,
+            .rank = op_rank,
+        });
+        self.last_key_rank = op_rank;
+        self.last_key_replica = op_id.replica;
+        self.last_key_seq = op_id.seq;
+        return true;
+    }
+
+    fn findSkip(self: *const Doc, id: EventId) ?SkipEv {
+        var i: usize = self.skips.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.skips.items[i].id.eql(id)) return self.skips.items[i];
+        }
+        return null;
+    }
+
+    fn isSkippedEvent(self: *const Doc, id: EventId) bool {
+        return self.findSkip(id) != null;
+    }
+
+    /// Undo one skipped event: forget its dense rank entry and restore the
+    /// frontier heads it displaced. Its skip record is the newest on the stack
+    /// (skips pop in reverse application order).
+    fn unapplySkip(self: *Doc, rec: SkipRec) !void {
+        if (rec.removed_len > self.removed_pool.items.len) return error.InvalidUnapply;
+        if (self.frontier_len == 0) return error.InvalidUnapply;
+        if (@as(usize, self.frontier_len) - 1 + rec.removed_len > MAX_DEPS) return error.InvalidUnapply;
+        if (self.skips.items.len == 0) return error.InvalidUnapply;
+        const top = self.skips.items[self.skips.items.len - 1];
+        if (!top.id.eql(rec.id)) return error.InvalidUnapply;
+        _ = self.skips.pop();
+        self.skip_deps.items.len = top.deps_start;
+        self.forget(rec.id);
+        const start = self.removed_pool.items.len - rec.removed_len;
+        try self.restoreFrontier(self.removed_pool.items[start..], rec.id);
+        self.removed_pool.items.len = start;
+        self.max_rank = self.frontierRank() - 1;
+    }
+
     /// The slot this insert will follow. Pure — no mutation — so a caller can
     /// predict the landing spot before applying (the JS layer's op bounds).
     fn insertPred(self: *Doc, op: InsertOp) !u32 {
         const anchor_slot = if (op.anchor) |a| self.slotOf(a.replica, a.seq) else 0;
-        if (op.anchor != null and anchor_slot == 0) return error.MissingAnchor;
+        if (op.anchor) |a| {
+            if (anchor_slot == 0) {
+                if (self.isSkippedChar(a.replica, a.seq)) return error.SkippedDependency;
+                return error.MissingAnchor;
+            }
+        }
 
         // Two cheap exits before any scan: an op that outranks everything is
         // placed right after its anchor (this is every locally minted op), and
@@ -1291,7 +1543,10 @@ pub const Doc = struct {
             var i: u32 = 0;
             while (i < t.len) : (i += 1) {
                 const slot = self.slotOf(t.id.replica, t.id.seq + i);
-                if (slot == 0) return error.MissingTarget;
+                if (slot == 0) {
+                    if (self.isSkippedChar(t.id.replica, t.id.seq + i)) return error.SkippedDependency;
+                    return error.MissingTarget;
+                }
                 undo[u] = .{ .slot = slot, .vis = 0, .prev_head = 0, .appended = false };
                 u += 1;
             }
@@ -1374,20 +1629,44 @@ pub const Doc = struct {
         if (self.applied_log.items.len != 0) return error.InvalidHistory;
         const aa = self.allocator;
 
-        var members = std.ArrayListUnmanaged(*const Op).empty;
+        const Member = struct {
+            id: EventId,
+            rank: u32,
+            /// null = a skipped (rejected) event: it has no content to unapply,
+            /// only its event-graph effect.
+            op: ?*const Op,
+            deps: []const EventId,
+        };
+        var members = std.ArrayListUnmanaged(Member).empty;
         defer members.deinit(aa);
         for (ops) |*op| {
-            if (self.isApplied(op.id())) try members.append(aa, op);
+            // A skipped event's history entry is the skip record, never the op
+            // payload (whose content was rejected).
+            if (self.isSkippedEvent(op.id())) continue;
+            if (self.isApplied(op.id())) try members.append(aa, .{
+                .id = op.id(),
+                .rank = op.rank(),
+                .op = op,
+                .deps = op.deps(),
+            });
         }
-        std.sort.pdq(*const Op, members.items, {}, struct {
-            fn lt(_: void, a: *const Op, b: *const Op) bool {
+        for (self.skips.items) |ev| {
+            try members.append(aa, .{
+                .id = ev.id,
+                .rank = ev.rank,
+                .op = null,
+                .deps = self.skip_deps.items[ev.deps_start..][0..ev.deps_len],
+            });
+        }
+        std.sort.pdq(Member, members.items, {}, struct {
+            fn lt(_: void, a: Member, b: Member) bool {
                 return keyCompare(
-                    a.rank(),
-                    a.id().replica,
-                    a.id().seq,
-                    b.rank(),
-                    b.id().replica,
-                    b.id().seq,
+                    a.rank,
+                    a.id.replica,
+                    a.id.seq,
+                    b.rank,
+                    b.id.replica,
+                    b.id.seq,
                 ) == .lt;
             }
         }.lt);
@@ -1411,20 +1690,35 @@ pub const Doc = struct {
         try seen.ensureTotalCapacity(aa, @intCast(members.items.len));
 
         var sim = FrontierSim{};
-        for (members.items) |op| {
-            const id = op.id();
-            const rank = op.rank();
+        for (members.items) |m| {
+            const id = m.id;
+            const rank = m.rank;
             const key = id.key();
             if (seen.contains(key)) return error.InvalidHistory;
-            for (op.deps()) |dep| {
+            for (m.deps) |dep| {
                 if (!seen.contains(dep.key())) return error.InvalidHistory;
             }
             const removed_start = self.base_removed.items.len;
-            for (op.deps()) |dep| {
+            for (m.deps) |dep| {
                 if (sim.remove(dep.key())) try self.base_removed.append(aa, dep);
             }
             const removed_len: u8 = @intCast(self.base_removed.items.len - removed_start);
             if (self.appliedRank(id) != rank) return error.InvalidHistory;
+            const op = m.op orelse {
+                // Skipped event: no content, but it was part of the fold's
+                // event graph and frontier, so record its transition.
+                try self.base_events.append(aa, .{
+                    .id = id,
+                    .rank = rank,
+                    .kind = .skip,
+                    .target_start = @intCast(self.base_targets.items.len),
+                    .removed_start = @intCast(removed_start),
+                    .removed_len = removed_len,
+                });
+                try sim.put(.{ .replica = id.replica, .seq = id.seq, .rank = rank });
+                seen.putAssumeCapacity(key, {});
+                continue;
+            };
             switch (op.*) {
                 .insert => |o| {
                     if (o.text.len == 0) return error.InvalidHistory;
@@ -1557,6 +1851,7 @@ pub const Doc = struct {
                         try self.unapplyVis(r);
                         self.allocator.free(r.undo);
                     },
+                    .skip => |r| try self.unapplySkip(r),
                 }
                 // Pop only once the fold matches again: a defensive error must
                 // not leave the log describing a document it no longer does.
@@ -1648,6 +1943,7 @@ pub const Doc = struct {
                 }
                 self.forget(ev.id);
             },
+            .skip => self.forget(ev.id),
         }
         const removed_slice = self.base_removed.items[ev.removed_start .. ev.removed_start + ev.removed_len];
         try self.restoreFrontier(removed_slice, ev.id);
@@ -1766,6 +2062,7 @@ pub const Doc = struct {
         return switch (rec) {
             .insert => |r| r.id,
             .vis => |r| r.id,
+            .skip => |r| r.id,
         };
     }
 
@@ -1833,16 +2130,27 @@ pub const Doc = struct {
     /// inverts each op (insert -> hide, hide -> show, show -> hide); redo
     /// re-applies it forward (insert -> show, hide -> hide, show -> show).
     /// Minted in one Batch without applying; the id/rank clock is reserved.
-    fn mintStep(self: *Doc, start: usize, end: usize, comptime redo: bool) !Step {
-        const count = end - start;
+    fn mintStep(self: *Doc, start: usize, end: usize, comptime redo: bool) !?Step {
+        // Skipped (rejected) events have no content to invert: they contribute
+        // no compensating op, and a unit that is entirely skipped has nothing
+        // to undo/redo at all.
+        var emittable: usize = 0;
         var total_targets: usize = 0;
         for (self.applied_log.items[start..end]) |rec| {
-            total_targets += switch (rec) {
-                .insert => 1,
-                .vis => |r| r.undo.len,
-            };
+            switch (rec) {
+                .insert => {
+                    total_targets += 1;
+                    emittable += 1;
+                },
+                .vis => |r| {
+                    total_targets += r.undo.len;
+                    emittable += 1;
+                },
+                .skip => {},
+            }
         }
-        const ops = try self.allocator.alloc(Op, count);
+        if (emittable == 0) return null;
+        const ops = try self.allocator.alloc(Op, emittable);
         errdefer self.allocator.free(ops);
         const targets_buf = try self.allocator.alloc(Target, total_targets);
         errdefer self.allocator.free(targets_buf);
@@ -1851,7 +2159,8 @@ pub const Doc = struct {
         self.beginBatch(&batch);
         defer self.abortBatch(&batch);
         var ti: usize = 0;
-        for (self.applied_log.items[start..end], 0..) |rec, k| {
+        var k: usize = 0;
+        for (self.applied_log.items[start..end]) |rec| {
             var visible: u8 = 0;
             var tslice: []const Target = undefined;
             switch (rec) {
@@ -1868,9 +2177,11 @@ pub const Doc = struct {
                     ti += r.undo.len;
                     visible = if (redo) r.visible else (if (r.visible == 0) @as(u8, 1) else 0);
                 },
+                .skip => continue,
             }
             const vis = try self.pushVis(&batch, if (visible == 0) .hide else .show, tslice);
             ops[k] = if (visible == 0) .{ .hide = vis } else .{ .show = vis };
+            k += 1;
         }
         self.next_seq = batch.next_seq;
         self.max_rank = @max(self.max_rank, batch.rank);
@@ -1894,6 +2205,10 @@ pub const Doc = struct {
         }
         var best: ?usize = null;
         for (self.applied_log.items, 0..) |rec, i| {
+            switch (rec) {
+                .skip => continue, // nothing to undo
+                else => {},
+            }
             const id = recordId(rec);
             if (id.replica != self.replica) continue;
             if (cursor) |c| {
@@ -1903,7 +2218,7 @@ pub const Doc = struct {
         }
         const idx = best orelse return null;
         const range = self.unitRange(idx);
-        var step = try self.mintStep(range.start, range.end, false);
+        var step = (try self.mintStep(range.start, range.end, false)) orelse return null;
         step.cursor = self.lowestInRange(range.start, range.end);
         return step;
     }
@@ -1915,7 +2230,7 @@ pub const Doc = struct {
         const c = cursor orelse return null;
         const idx = self.findRecordIndex(c) orelse return error.UnknownId;
         const range = self.unitRange(idx);
-        var step = try self.mintStep(range.start, range.end, true);
+        var step = (try self.mintStep(range.start, range.end, true)) orelse return null;
 
         // Next *unit*: the least self-op strictly after `c` that is not part of
         // the unit just redone (its other ops are also > c; taking one of them
@@ -1923,6 +2238,10 @@ pub const Doc = struct {
         var next_op: ?EventId = null;
         for (self.applied_log.items, 0..) |r2, i| {
             if (i >= range.start and i < range.end) continue;
+            switch (r2) {
+                .skip => continue,
+                else => {},
+            }
             const id = recordId(r2);
             if (id.replica != self.replica) continue;
             if (!self.orderAfter(id, c)) continue;
@@ -2300,6 +2619,42 @@ pub const Doc = struct {
         errdefer allocator.free(version);
         @memcpy(version, self.frontier[0..self.frontier_len]);
 
+        const nsk: usize = self.skips.items.len;
+        const ndeps: usize = self.skip_deps.items.len;
+        const skip_replica = try allocator.alloc(u16, nsk);
+        errdefer allocator.free(skip_replica);
+        const skip_seq = try allocator.alloc(u32, nsk);
+        errdefer allocator.free(skip_seq);
+        const skip_rank = try allocator.alloc(u32, nsk);
+        errdefer allocator.free(skip_rank);
+        const skip_len = try allocator.alloc(u32, nsk);
+        errdefer allocator.free(skip_len);
+        const skip_off = try allocator.alloc(u32, nsk + 1);
+        errdefer allocator.free(skip_off);
+        const skip_deps_replica = try allocator.alloc(u16, ndeps);
+        errdefer allocator.free(skip_deps_replica);
+        const skip_deps_seq = try allocator.alloc(u32, ndeps);
+        errdefer allocator.free(skip_deps_seq);
+        var off_i: usize = 0;
+        for (self.skips.items, 0..) |ev, si| {
+            skip_replica[si] = ev.id.replica;
+            skip_seq[si] = ev.id.seq;
+            skip_rank[si] = ev.rank;
+            skip_len[si] = ev.text_len;
+            skip_off[si] = @intCast(off_i);
+            // Copy by pool position so a gap-free snapshot survives any future
+            // pool reuse; deps_start is dense today, but derive from the
+            // running copy to stay exact.
+            var di: usize = 0;
+            while (di < ev.deps_len) : (di += 1) {
+                const dep = self.skip_deps.items[ev.deps_start + di];
+                skip_deps_replica[off_i] = dep.replica;
+                skip_deps_seq[off_i] = dep.seq;
+                off_i += 1;
+            }
+        }
+        skip_off[nsk] = @intCast(ndeps);
+
         return .{
             .allocator = allocator,
             .author = self.replica,
@@ -2315,6 +2670,13 @@ pub const Doc = struct {
             .hist_seq = hist_seq,
             .hist_rank = hist_rank,
             .hist_vis = hist_vis,
+            .skip_replica = skip_replica,
+            .skip_seq = skip_seq,
+            .skip_rank = skip_rank,
+            .skip_len = skip_len,
+            .skip_off = skip_off,
+            .skip_deps_replica = skip_deps_replica,
+            .skip_deps_seq = skip_deps_seq,
         };
     }
 
@@ -2333,6 +2695,10 @@ pub const Doc = struct {
             // is neither a node nor a frontier head; its replica still appears
             // in the snapshot, so restoring as the same author must be refused.
             for (snap.hist_replica) |r| {
+                if (r == replica) return error.ReplicaAlreadyUsed;
+            }
+            // A rejected (ghost) event also occupies its replica's seq space.
+            for (snap.skip_replica) |r| {
                 if (r == replica) return error.ReplicaAlreadyUsed;
             }
         }
@@ -2371,6 +2737,14 @@ pub const Doc = struct {
         for (snap.version) |v| if (v.replica == replica) {
             max = @max(max, v.seq);
         };
+        // Skipped (ghost) events occupy the replica's seq space too: an insert
+        // run consumes skip_len seqs. Ignoring them would let a resuming
+        // replica re-mint a seq the fold already holds as a ghost, and the new
+        // op would be silently dropped as redelivery.
+        for (snap.skip_replica, 0..) |r, i| if (r == replica) {
+            const run: u64 = @as(u64, snap.skip_seq[i]) + @max(snap.skip_len[i], 1) - 1;
+            if (run <= std.math.maxInt(u32)) max = @max(max, @as(u32, @intCast(run)));
+        };
         return max;
     }
 
@@ -2398,6 +2772,7 @@ pub const Doc = struct {
         next_seq: u32,
     ) !Doc {
         if (!snap.historyShapeOk()) return error.InvalidSnapshot;
+        if (!snap.skipShapeOk()) return error.InvalidSnapshot;
         const hist_len: usize = snap.hist_replica.len;
         const cap: u32 = @intCast(@max(snap.rank.len + 8, 64));
         var doc = try Doc.init(allocator, replica, cap);
@@ -2411,6 +2786,10 @@ pub const Doc = struct {
         for (snap.seq) |q| max_seq = @max(max_seq, q);
         for (snap.version) |v| max_seq = @max(max_seq, v.seq);
         for (snap.hist_seq) |q| max_seq = @max(max_seq, q);
+        for (snap.skip_seq, 0..) |q, i| {
+            const run: u64 = @as(u64, q) + @max(snap.skip_len[i], 1) - 1;
+            max_seq = @max(max_seq, run);
+        }
         doc.restored_max_seq = max_seq;
 
         try doc.reserveSlots(snap.rank.len);
@@ -2447,6 +2826,37 @@ pub const Doc = struct {
             const ix = try doc.ensureSeq(v.replica, v.seq);
             doc.recordRank(ix, v.seq, v.rank);
         }
+        // Skipped (rejected) events: no nodes/history, but their dense rank
+        // entries make `isApplied` true so deps on them resolve, and their deps
+        // ride along for a later `loadHistory` reconstruction.
+        if (snap.skip_replica.len > 0) {
+            try doc.skips.ensureTotalCapacity(allocator, snap.skip_replica.len);
+            try doc.skip_deps.ensureTotalCapacity(allocator, snap.skip_deps_replica.len);
+            var si: usize = 0;
+            while (si < snap.skip_replica.len) : (si += 1) {
+                const ix = try doc.ensureSeq(snap.skip_replica[si], snap.skip_seq[si]);
+                doc.recordRank(ix, snap.skip_seq[si], snap.skip_rank[si]);
+                const dstart = snap.skip_off[si];
+                const dend = snap.skip_off[si + 1];
+                const deps_len = dend - dstart;
+                if (deps_len > MAX_DEPS) return error.InvalidSnapshot;
+                const pool_start: u32 = @intCast(doc.skip_deps.items.len);
+                var di: usize = dstart;
+                while (di < dend) : (di += 1) {
+                    doc.skip_deps.appendAssumeCapacity(.{
+                        .replica = snap.skip_deps_replica[di],
+                        .seq = snap.skip_deps_seq[di],
+                    });
+                }
+                doc.skips.appendAssumeCapacity(.{
+                    .id = .{ .replica = snap.skip_replica[si], .seq = snap.skip_seq[si] },
+                    .rank = snap.skip_rank[si],
+                    .deps_start = pool_start,
+                    .deps_len = @intCast(deps_len),
+                    .text_len = snap.skip_len[si],
+                });
+            }
+        }
         doc.base_frontier_len = doc.frontier_len;
         @memcpy(doc.base_frontier[0..doc.frontier_len], doc.frontier[0..doc.frontier_len]);
         // Include the frontier heads and history entries: a hide/show with the
@@ -2456,6 +2866,7 @@ pub const Doc = struct {
         for (snap.rank) |r| max_rank = @max(max_rank, r);
         for (snap.version) |v| max_rank = @max(max_rank, v.rank);
         for (snap.hist_rank) |r| max_rank = @max(max_rank, r);
+        for (snap.skip_rank) |r| max_rank = @max(max_rank, r);
         doc.max_rank = max_rank;
 
         doc.next_seq = next_seq;
@@ -2485,6 +2896,13 @@ pub const Doc = struct {
                 key_rank = r;
                 key_replica = snap.hist_replica[hi];
                 key_seq = snap.hist_seq[hi];
+            }
+        }
+        for (snap.skip_rank, 0..) |r, ki| {
+            if (key_rank == 0 or keyCompare(r, snap.skip_replica[ki], snap.skip_seq[ki], key_rank, key_replica, key_seq) == .gt) {
+                key_rank = r;
+                key_replica = snap.skip_replica[ki];
+                key_seq = snap.skip_seq[ki];
             }
         }
         doc.base_key_rank = key_rank;
@@ -4892,4 +5310,220 @@ test "unit shape rejects seqs inside an insert run or leaving holes" {
     try expectSnapshotEq(&before, &after);
     try std.testing.expectEqual(@as(u32, 0), doc.slotOf(2, 1));
     try std.testing.expectEqual(@as(u32, 0), doc.slotOf(2, 2));
+}
+
+test "skipUnit folds a rejected unit as a contentless ghost" {
+    var writer = try Doc.init(std.testing.allocator, 1, 64);
+    defer writer.deinit();
+    const op_a = try writer.localInsert(0, &[_]u16{'a'});
+    const op_b = try writer.localInsert(1, &[_]u16{'b'});
+
+    var peer = try Doc.init(std.testing.allocator, 3, 64);
+    defer peer.deinit();
+    _ = try peer.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    _ = try peer.apply(MultiOp.init(&.{.{ .insert = op_b }}));
+    const op_c = try peer.localInsert(0, &[_]u16{'c'});
+    try std.testing.expect(op_c.deps_len == 1);
+    try std.testing.expect(op_c.deps[0].eql(op_b.id));
+
+    var doc = try Doc.init(std.testing.allocator, 9, 64);
+    defer doc.deinit();
+    _ = try doc.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    try std.testing.expectEqual(@as(u32, 1), try doc.skipUnit(MultiOp.init(&.{.{ .insert = op_b }})));
+    try expectRender(&doc, "a");
+    try std.testing.expect(doc.isApplied(op_b.id));
+    // Redelivery of a skipped unit is a no-op.
+    try std.testing.expectEqual(@as(u32, 0), try doc.skipUnit(MultiOp.init(&.{.{ .insert = op_b }})));
+    // A unit whose dep is the skipped event still applies.
+    try std.testing.expectEqual(@as(u32, 1), try doc.apply(MultiOp.init(&.{.{ .insert = op_c }})));
+    try expectRender(&doc, "ca");
+
+    // A rejected unit still has to be in canonical order and have its deps.
+    const stale = InsertOp{
+        .id = .{ .replica = 1, .seq = 99 },
+        .rank = 1,
+        .anchor = null,
+        .text = &[_]u16{'z'},
+    };
+    try std.testing.expectError(error.OutOfOrder, doc.skipUnit(MultiOp.init(&.{.{ .insert = stale }})));
+    var orphan = InsertOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 99,
+        .anchor = null,
+        .text = &[_]u16{'z'},
+    };
+    orphan.deps[0] = .{ .replica = 77, .seq = 1 };
+    orphan.deps_len = 1;
+    try std.testing.expectError(error.MissingDep, doc.skipUnit(MultiOp.init(&.{.{ .insert = orphan }})));
+}
+
+test "an op anchored to rejected content is folded as a ghost too" {
+    var writer = try Doc.init(std.testing.allocator, 1, 64);
+    defer writer.deinit();
+    const op_a = try writer.localInsert(0, &[_]u16{'a'});
+    const op_b = try writer.localInsert(1, &[_]u16{'b'});
+
+    var child_writer = try Doc.init(std.testing.allocator, 2, 64);
+    defer child_writer.deinit();
+    _ = try child_writer.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    _ = try child_writer.apply(MultiOp.init(&.{.{ .insert = op_b }}));
+    const op_child = try child_writer.localInsert(2, &[_]u16{'x'}); // anchored to 'b'
+
+    var doc = try Doc.init(std.testing.allocator, 9, 64);
+    defer doc.deinit();
+    _ = try doc.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    _ = try doc.skipUnit(MultiOp.init(&.{.{ .insert = op_b }}));
+    try expectRender(&doc, "a");
+    // Its anchor is a rejected char: the child folds as a ghost, not an error.
+    try std.testing.expectEqual(@as(u32, 1), try doc.apply(MultiOp.init(&.{.{ .insert = op_child }})));
+    try expectRender(&doc, "a");
+    try std.testing.expect(doc.isApplied(op_child.id));
+}
+
+test "unapply unwinds a skipped event and restores the frontier" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const a = try doc.localInsert(0, &[_]u16{'a'});
+    var op = InsertOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 2,
+        .anchor = null,
+        .text = &[_]u16{'z'},
+    };
+    op.deps[0] = a.id;
+    op.deps_len = 1;
+    try std.testing.expectEqual(@as(u32, 1), try doc.skipUnit(MultiOp.init(&.{.{ .insert = op }})));
+    try expectRender(&doc, "a"); // the ghost adds no content
+
+    try std.testing.expectEqual(@as(u32, 1), try doc.unapply(1));
+    try expectRender(&doc, "a");
+    try std.testing.expect(!doc.isApplied(op.id));
+    try std.testing.expect(doc.frontierContains(a.id.key()));
+
+    // Re-skipping after the unwind works, and unwinding past it unwinds the
+    // insert it displaced too.
+    try std.testing.expectEqual(@as(u32, 1), try doc.skipUnit(MultiOp.init(&.{.{ .insert = op }})));
+    try expectRender(&doc, "a");
+    try std.testing.expectEqual(@as(u32, 2), try doc.unapply(2));
+    try expectRender(&doc, "");
+}
+
+test "a snapshot carries skipped events so deps and ordering survive a restore" {
+    var writer = try Doc.init(std.testing.allocator, 1, 64);
+    defer writer.deinit();
+    const op_a = try writer.localInsert(0, &[_]u16{'a'});
+    const op_b = try writer.localInsert(1, &[_]u16{'b'});
+
+    var peer = try Doc.init(std.testing.allocator, 3, 64);
+    defer peer.deinit();
+    _ = try peer.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    _ = try peer.apply(MultiOp.init(&.{.{ .insert = op_b }}));
+    const op_c = try peer.localInsert(0, &[_]u16{'c'});
+
+    var doc = try Doc.init(std.testing.allocator, 9, 64);
+    defer doc.deinit();
+    _ = try doc.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    _ = try doc.skipUnit(MultiOp.init(&.{.{ .insert = op_b }}));
+
+    var snap = try doc.snapshotAlloc(std.testing.allocator);
+    defer snap.deinit();
+    try std.testing.expectEqual(@as(usize, 1), snap.skip_replica.len);
+    try std.testing.expectEqual(@as(u32, 1), snap.skip_len[0]);
+
+    var restored = try Doc.fromSnapshot(std.testing.allocator, &snap, 4);
+    defer restored.deinit();
+    try expectRender(&restored, "a");
+    try std.testing.expect(restored.isApplied(op_b.id));
+    try std.testing.expectEqual(@as(u32, 1), try restored.apply(MultiOp.init(&.{.{ .insert = op_c }})));
+    try expectRender(&restored, "ca");
+
+    // A fresh snapshot of the restored fold still carries the skip.
+    var snap2 = try restored.snapshotAlloc(std.testing.allocator);
+    defer snap2.deinit();
+    try std.testing.expectEqual(@as(usize, 1), snap2.skip_replica.len);
+}
+
+test "loadHistory accepts a snapshot with a skipped event and unwinds it" {
+    var doc = try Doc.init(std.testing.allocator, 1, 64);
+    defer doc.deinit();
+    const op_a = try doc.localInsert(0, &[_]u16{'a'});
+    var op_b = InsertOp{
+        .id = .{ .replica = 2, .seq = 1 },
+        .rank = 2,
+        .anchor = null,
+        .text = &[_]u16{'b'},
+    };
+    op_b.deps[0] = op_a.id;
+    op_b.deps_len = 1;
+    try std.testing.expectEqual(@as(u32, 1), try doc.skipUnit(MultiOp.init(&.{.{ .insert = op_b }})));
+    try expectRender(&doc, "a");
+
+    var snap = try doc.snapshotAlloc(std.testing.allocator);
+    defer snap.deinit();
+    var restored = try Doc.fromSnapshot(std.testing.allocator, &snap, 5);
+    defer restored.deinit();
+    try expectRender(&restored, "a");
+    // The origin payloads: only 'a' has content; the skip is synthesized from
+    // the snapshot's skip records.
+    try restored.loadHistory(&[_]Op{.{ .insert = op_a }});
+    try std.testing.expectEqual(@as(u32, 1), try restored.unapply(1)); // the skip
+    try expectRender(&restored, "a");
+    try std.testing.expectEqual(@as(u32, 1), try restored.unapply(1)); // the insert
+    try expectRender(&restored, "");
+}
+
+test "resuming restore as a replica whose only event is a skipped insert run resumes past its seqs" {
+    var writer = try Doc.init(std.testing.allocator, 1, 64);
+    defer writer.deinit();
+    const op_a = try writer.localInsert(0, &[_]u16{'a'});
+    var writer2 = try Doc.init(std.testing.allocator, 2, 64);
+    defer writer2.deinit();
+    const op_b = try writer2.localInsert(0, &[_]u16{ 'x', 'y', 'z' }); // seq 1, len 3
+    try std.testing.expectEqual(@as(u32, 1), op_b.id.seq);
+    try std.testing.expectEqual(@as(usize, 3), op_b.text.len);
+
+    var doc = try Doc.init(std.testing.allocator, 9, 64);
+    defer doc.deinit();
+    _ = try doc.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    try std.testing.expectEqual(@as(u32, 1), try doc.skipUnit(MultiOp.init(&.{.{ .insert = op_b }})));
+
+    var snap = try doc.snapshotAlloc(std.testing.allocator);
+    defer snap.deinit();
+
+    // Strict restore still refuses a replica that only appears as a ghost.
+    try std.testing.expectError(error.ReplicaAlreadyUsed, Doc.fromSnapshot(std.testing.allocator, &snap, 2));
+
+    // ... including when a later event from another replica supersedes the
+    // ghost, so replica 2 is no longer a frontier head and appears in no node,
+    // history or version entry — only in the skip records.
+    var writer3 = try Doc.init(std.testing.allocator, 3, 64);
+    defer writer3.deinit();
+    _ = try writer3.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    _ = try writer3.apply(MultiOp.init(&.{.{ .insert = op_b }}));
+    const op_c = try writer3.localInsert(0, &[_]u16{'c'});
+    try std.testing.expectEqual(@as(u32, 1), try doc.apply(MultiOp.init(&.{.{ .insert = op_c }})));
+    var snap2 = try doc.snapshotAlloc(std.testing.allocator);
+    defer snap2.deinit();
+    var ghost_only = false;
+    for (snap2.skip_replica) |r| {
+        if (r == 2) ghost_only = true;
+    }
+    try std.testing.expect(ghost_only);
+    var in_version = false;
+    for (snap2.version) |v| {
+        if (v.replica == 2) in_version = true;
+    }
+    try std.testing.expect(!in_version);
+    try std.testing.expectError(error.ReplicaAlreadyUsed, Doc.fromSnapshot(std.testing.allocator, &snap2, 2));
+
+    // Resuming restore as replica 2 must resume past the whole skipped run
+    // (seqs 1..3), or the next local op would collide with the ghost and be
+    // dropped as redelivery.
+    var restored = try Doc.fromSnapshotResuming(std.testing.allocator, &snap, 2);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(u32, 4), restored.next_seq);
+    const next = try restored.localInsert(1, &[_]u16{'q'});
+    try std.testing.expectEqual(@as(u16, 2), next.id.replica);
+    try std.testing.expectEqual(@as(u32, 4), next.id.seq);
+    try std.testing.expectEqual(@as(u32, 2), restored.visibleLength());
 }

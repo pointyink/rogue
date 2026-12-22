@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createSyncClient } from './sync-client.js'
 import { encodeEnvelope } from './v3/envelope.js'
 import * as ackV0 from '@pointyink/serde/ack_v0'
-import { cachedRows, maxEnvSeqPerReplica } from './doc-cache.js'
+import { cachedRows, maxEnvSeqPerReplica, addRejectedGid, rejectedGids, REJECT_VERSION } from './doc-cache.js'
 import { enqueue, pendingFor } from './oplog.js'
 
 // In-memory outbox standing in for the IndexedDB oplog, so the tests can see
@@ -53,6 +53,8 @@ vi.mock('./doc-cache.js', () => ({
   maxEnvSeqPerReplica: vi.fn(() => Promise.resolve({})),
   countPerReplica: vi.fn(() => Promise.resolve({})),
   markAcked: vi.fn(() => Promise.resolve()),
+  addRejectedGid: vi.fn(() => Promise.resolve()),
+  rejectedGids: vi.fn(() => Promise.resolve([])),
   REJECT_VERSION: '0.4.3',
   clearDoc: vi.fn(() => Promise.resolve()),
 }))
@@ -116,7 +118,7 @@ function v3Body(replica, seq, rank = 1) {
 const envFrame = (replica, envSeq, body) => frame(DISC_OPAQUE, encodeEnvelope({ replica, envSeq, body }))
 
 const meta = (/** @type {Record<string, any>} */ o = {}) => ({
-  id: 's1', size: 3, format: 'v3', engine_version: 'R3S1', created_at: '', floors: { '1': 5 }, ...o,
+  id: 's1', size: 3, format: 'v3', engine_version: 'R3S2', created_at: '', floors: { '1': 5 }, ...o,
 })
 
 /** @param {{ list?: any[], blobs?: Record<string, number[]>, restored?: boolean }} snap */
@@ -143,6 +145,8 @@ beforeEach(() => {
   vi.stubGlobal('WebSocket', FakeWebSocket)
   vi.mocked(cachedRows).mockResolvedValue([])
   vi.mocked(maxEnvSeqPerReplica).mockResolvedValue({})
+  vi.mocked(rejectedGids).mockResolvedValue([])
+  vi.mocked(addRejectedGid).mockResolvedValue(undefined)
 })
 afterEach(() => vi.unstubAllGlobals())
 
@@ -512,6 +516,132 @@ describe('v3 snapshot bootstrap', () => {
     for (let i = 0; i < 4; i++) expect(bodyOf(ws.sent[i])).toEqual(v3Body(4, i + 1, i + 1))
   })
 
+  it('a v3_rejections verdict skips the envelope through skipOp instead of mergeOp', async () => {
+    const mergeOp = vi.fn((/** @type {Uint8Array} */ _p) => /** @type {'applied'} */ ('applied'))
+    const skipOp = vi.fn((/** @type {Uint8Array} */ _p) => /** @type {'applied'} */ ('applied'))
+    const client = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp,
+      skipOp,
+      getToken: () => Promise.resolve('tok'),
+      format: /** @type {'v3'} */ ('v3'),
+      replicaId: 4,
+      persist: false,
+    })
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', replicas: { '5': { floor: 2, next: 3 } } })))
+    // One verdict for this validator, one for an older one (ignored).
+    ws.emit(frame(DISC_JSON, json({ type: 'v3_rejections', rejected: { '5:2': [REJECT_VERSION] } })))
+    ws.emit(frame(DISC_JSON, json({ type: 'v3_rejections', rejected: { '5:1': ['0.0.1'] } })))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await tick()
+
+    ws.emit(envFrame(5, 1, v3Body(5, 1)))
+    ws.emit(envFrame(5, 2, v3Body(5, 2)))
+    await tick()
+    // 5:1 (mismatched version) applied normally; 5:2 skip-folded as a ghost.
+    expect(mergeOp).toHaveBeenCalledTimes(1)
+    expect(mergeOp.mock.calls[0][0]).toEqual(v3Body(5, 1))
+    expect(skipOp).toHaveBeenCalledTimes(1)
+    expect(skipOp.mock.calls[0][0]).toEqual(v3Body(5, 2))
+    expect(addRejectedGid).toHaveBeenCalledWith('doc-v3', 'env:5:2')
+  })
+
+  it('cache replay skip-folds rows whose envelope is in the local verdict store', async () => {
+    vi.mocked(rejectedGids).mockResolvedValueOnce(['env:5:2'])
+    const mergeOp = vi.fn((/** @type {Uint8Array} */ _p) => /** @type {'applied'} */ ('applied'))
+    const skipOp = vi.fn((/** @type {Uint8Array} */ _p) => /** @type {'applied'} */ ('applied'))
+    vi.mocked(cachedRows).mockResolvedValue([
+      { payload: v3Body(5, 1), own: false, acked: true, format: 'v3', envReplica: 5, envSeq: 1 },
+      { payload: v3Body(5, 2), own: false, acked: true, format: 'v3', envReplica: 5, envSeq: 2 },
+    ])
+    createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp,
+      skipOp,
+      getToken: () => Promise.resolve('tok'),
+      format: /** @type {'v3'} */ ('v3'),
+      replicaId: 4,
+      persist: true,
+    })
+    await vi.waitFor(() => expect(mergeOp).toHaveBeenCalledTimes(1))
+    expect(mergeOp.mock.calls[0][0]).toEqual(v3Body(5, 1))
+    expect(skipOp).toHaveBeenCalledTimes(1)
+    expect(skipOp.mock.calls[0][0]).toEqual(v3Body(5, 2))
+  })
+
+  it('reject() maps the inner id to its envelope address and re-reports unrecorded verdicts', async () => {
+    const mergeOp = vi.fn(() => /** @type {'applied'} */ ('applied'))
+    const client = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp,
+      getToken: () => Promise.resolve('tok'),
+      format: /** @type {'v3'} */ ('v3'),
+      replicaId: 4,
+      persist: false,
+    })
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', replicas: { '5': { floor: 1, next: 2 } } })))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await tick()
+    ws.emit(envFrame(5, 1, v3Body(5, 9)))
+    await tick()
+
+    // The node rejected the unit (inner id 5:9) it applied from envelope 5:1.
+    client.reject('5:9')
+    /** @param {Uint8Array} f */
+    const jsons = (f) => {
+      if (new DataView(f.buffer, f.byteOffset).getUint16(0, true) !== DISC_JSON) return null
+      return JSON.parse(new TextDecoder().decode(f.subarray(6)))
+    }
+    const sent = ws.sent.map(jsons).filter((m) => m && m.type === 'reject_op')
+    expect(sent).toEqual([{ type: 'reject_op', gid: '5:1', version: expect.any(String) }])
+    expect(addRejectedGid).toHaveBeenCalledWith('doc-v3', 'env:5:1')
+
+    // At bootstrap the server's verdict list omits our local verdict: re-report.
+    ws.emit(frame(DISC_JSON, json({ type: 'v3_rejections', rejected: {} })))
+    await tick()
+    const re = ws.sent.map(jsons).filter((m) => m && m.type === 'reject_op')
+    expect(re).toHaveLength(2)
+    expect(re[1]).toEqual({ type: 'reject_op', gid: '5:1', version: expect.any(String) })
+  })
+
+  it('a cached row rejected later maps its inner id to its envelope address', async () => {
+    vi.mocked(cachedRows).mockResolvedValueOnce([
+      { payload: v3Body(9, 7), own: false, acked: true, format: 'v3', envReplica: 5, envSeq: 2 },
+    ])
+    const mergeOp = vi.fn((/** @type {Uint8Array} */ _p) => /** @type {'applied'} */ ('applied'))
+    const client = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp,
+      getToken: () => Promise.resolve('tok'),
+      format: /** @type {'v3'} */ ('v3'),
+      replicaId: 4,
+      persist: true,
+    })
+    await vi.waitFor(() => expect(mergeOp).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+
+    // The node later rejects the cached unit (inner id 9:7).
+    client.reject('9:7')
+    expect(addRejectedGid).toHaveBeenCalledWith('doc-v3', 'env:5:2')
+    const sent = ws.sent
+      .filter((f) => new DataView(f.buffer, f.byteOffset).getUint16(0, true) === DISC_JSON)
+      .map((f) => JSON.parse(new TextDecoder().decode(f.subarray(6))))
+      .filter((m) => m.type === 'reject_op')
+    expect(sent).toEqual([{ type: 'reject_op', gid: '5:2', version: expect.any(String) }])
+  })
+
   it('saveSnapshot uploads the snapshot with contiguous durable floors', async () => {
     vi.stubGlobal('fetch', vi.fn(async (/** @type {string} */ url, /** @type {any} */ init = {}) => {
       if ((init.method ?? 'GET') === 'GET' && String(url).endsWith('/snapshots')) return { ok: true, json: async () => [] }
@@ -552,7 +682,7 @@ describe('v3 snapshot bootstrap', () => {
     const post = /** @type {any} */ (await vi.mocked(fetch).mock.results.at(-1)?.value)
     expect(post.ok).toBe(true)
     const call = vi.mocked(fetch).mock.calls.find((c) => c[1]?.method === 'POST')
-    expect(String(call?.[0])).toContain('engine_version=R3S1')
+    expect(String(call?.[0])).toContain('engine_version=R3S2')
     expect(decodeURIComponent(String(call?.[0]))).toContain('floors={"4":2,"5":1}')
     expect(call?.[1]?.body).toEqual(snapBytes)
   })

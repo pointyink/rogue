@@ -109,6 +109,11 @@ export function createEngine({ replica, capacity, onError }: {
     visLen(): any;
     /** @param {Uint8Array} payload @returns {number} 1 applied, 0 park, -1 drop */
     merge(payload: Uint8Array): number;
+    /** Fold a rejected payload as a bookkeeping-only ghost: its event ids and
+     *  ranks stay in the fold (deps, canonical order) with no content applied
+     *  and no render/validation. Returns true on success (including a
+     *  redelivery, where the engine reports 0 events). @param {Uint8Array} payload */
+    skip(payload: Uint8Array): boolean;
     /** Full-document snapshot as opaque bytes, or null on failure. */
     snapshot(): Uint8Array<ArrayBufferLike> | null;
     /**

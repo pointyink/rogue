@@ -25,6 +25,8 @@ import {
   maxEnvSeqPerReplica,
   countPerReplica,
   markAcked,
+  addRejectedGid,
+  rejectedGids,
   REJECT_VERSION,
   clearDoc as clearCacheDoc,
 } from './doc-cache.js'
@@ -137,6 +139,7 @@ function frameVariable(disc, payload) {
  *   persist?: boolean,
  *   snapshot?: () => Uint8Array | null,
  *   restoreSnapshot?: (bytes: Uint8Array) => boolean,
+ *   skipOp?: (payload: Uint8Array) => ApplyOutcome | void,
  * }} SyncClientOptions
  *
  * @typedef {{
@@ -160,7 +163,7 @@ const WS_PROTOCOL = 'rogue.jwt'
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format = 'v2', replicaId, persist = true, snapshot, restoreSnapshot }) {
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format = 'v2', replicaId, persist = true, snapshot, restoreSnapshot, skipOp }) {
   const isV3 = format === 'v3'
   if (isV3 && !Number.isInteger(replicaId)) throw new Error('v3 sync-client requires replicaId')
   /** @param {Uint8Array} payload @returns {string | null} */
@@ -216,6 +219,60 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   // v3 outer envelope state.
   /** @type {Record<string, number>} highest cached envelope seq per replica */
   const envSeen = {}
+  // v3 rejection skip list, keyed by the outer envelope address the server
+  // owns ("replica:envSeq"): server `v3_rejections` verdicts matching this
+  // validator version plus our own local verdicts. A payload whose envelope is
+  // in this set is skip-folded (ghost event) instead of applied.
+  /** @type {Set<string>} */
+  const skipAddrs = new Set()
+  /** Verdicts this device holds that the server may not have recorded yet. */
+  /** @type {Set<string>} */
+  const localRejectAddrs = new Set()
+  /** inner unit group id -> envelope address it arrived in / was sent as. */
+  /** @type {Map<string, string>} */
+  const innerToAddr = new Map()
+
+  /** @param {string} addr */
+  const envRejectKey = (addr) => `env:${addr}`
+
+  /** Remember a rejection locally (the doc-cache rejected store is keyed by
+   *  version, so a validator fix reconsiders) and skip the envelope. */
+  function rememberRejection(/** @type {string} */ addr) {
+    if (!addr) return
+    skipAddrs.add(addr)
+    localRejectAddrs.add(addr)
+    addRejectedGid(docId, envRejectKey(addr)).catch((err) =>
+      console.error('[sync-client] rejection not remembered:', err),
+    )
+  }
+
+  /** Report one rejected envelope address to the server, as `reject_op` with
+   *  the address in `gid` (the v3 wire contract). Advisory and idempotent. */
+  function sendRejectOp(/** @type {string} */ addr) {
+    if (!addr || !ws || ws.readyState !== 1) return
+    const payload = new TextEncoder().encode(
+      JSON.stringify({ type: 'reject_op', gid: String(addr), version: REJECT_VERSION }),
+    )
+    ws.send(/** @type {BufferSource} */ (frameVariable(DISC_JSON_ENVELOPE, payload)))
+  }
+
+  /** Seed the skip list from this device's durable verdicts (env-keyed). */
+  async function loadLocalRejections() {
+    if (!isV3) return
+    try {
+      const keys = await rejectedGids(docId)
+      for (const k of keys) {
+        if (typeof k === 'string' && k.startsWith('env:')) {
+          const addr = k.slice(4)
+          skipAddrs.add(addr)
+          localRejectAddrs.add(addr)
+        }
+      }
+    } catch {
+      /* storage unavailable: an optimisation only */
+    }
+  }
+
   /** @type {number | null} next outer seq for our own replica (null until sync_state) */
   let ownNextEnv = null
   /** Last durable outer seq for our own replica, from sync_state (0 until then). */
@@ -401,7 +458,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   // refusal, not a park)? A rejected op is cached and applied in neither the
   // document nor the durable envelope floor, so the snapshot horizon must not
   // bridge past it: a snapshot floor that claims an envelope the body does not
-  // contain would hide that op from every R3S1 client for good (the same
+  // contain would hide that op from every R3S2 client for good (the same
   // "fixed validator reconsiders rejected ops" guarantee REJECT_VERSION keeps).
   let rejectedThisSync = false
 
@@ -533,7 +590,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    *  @param {Uint8Array} payload
    *  @param {boolean} cache
    *  @param {{ envReplica?: number, envSeq?: number, wireBytes?: number }} [env] */
-  function mergeAndAccount(payload, cache, env) {
+  function mergeAndAccount(payload, cache, env, useSkip = false) {
     // Merge first. A *parked* op (dependency missing) is not applied — and the
     // engine parks rather than throwing, so the outcome, not just an exception,
     // decides whether we may claim it. Either way the replica is recorded: a
@@ -542,7 +599,10 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     /** @type {ApplyOutcome} */
     let outcome
     try {
-      outcome = mergeOp(payload) ?? 'applied'
+      // A known-rejected v3 envelope folds as a ghost (`skipOp`), not applied
+      // and not validated; it counts as applied for the cache and the floor.
+      outcome =
+        (useSkip && typeof skipOp === 'function' ? skipOp(payload) : mergeOp(payload)) ?? 'applied'
       if (outcome === 'rejected') rejectedThisSync = true
       // Only a *parked* op is a hole: 'deferred' merely means an IME owns the DOM
       // and it will be applied on composition end — flagging it as a gap would
@@ -589,8 +649,8 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   /** Merge an op and append it to the doc cache (remote/WS path).
    *  @param {Uint8Array} payload
    *  @param {{ envReplica?: number, envSeq?: number, wireBytes?: number }} [env] */
-  function mergeOpTracked(payload, env) {
-    return mergeAndAccount(payload, true, env)
+  function mergeOpTracked(payload, env, useSkip = false) {
+    return mergeAndAccount(payload, true, env, useSkip)
   }
 
   /** @param {SyncStatus} s */
@@ -623,7 +683,11 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
       envSeq = ownNextEnv++
     }
     const innerId = groupIdOf(payload)
-    if (innerId) addrToInner.set(`${replicaId}:${envSeq}`, innerId)
+    if (innerId) {
+      const addr = `${replicaId}:${envSeq}`
+      addrToInner.set(addr, innerId)
+      innerToAddr.set(innerId, addr)
+    }
     const envelope = encodeEnvelope({ replica: /** @type {number} */ (replicaId), envSeq, body: payload })
     ws.send(/** @type {BufferSource} */ (frameVariable(DISC_OPAQUE_ENVELOPE, envelope)))
   }
@@ -771,12 +835,19 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
             return
           }
           const rep = String(env.replica)
+          const addr = `${env.replica}:${env.envSeq}`
+          const innerId = groupIdOf(env.body)
+          if (innerId) innerToAddr.set(innerId, addr)
           if (env.envSeq > (envSeen[rep] ?? 0)) envSeen[rep] = env.envSeq
-          const outcome = mergeOpTracked(env.body, {
-            envReplica: env.replica,
-            envSeq: env.envSeq,
-            wireBytes: payload.byteLength,
-          })
+          const outcome = mergeOpTracked(
+            env.body,
+            {
+              envReplica: env.replica,
+              envSeq: env.envSeq,
+              wireBytes: payload.byteLength,
+            },
+            skipAddrs.has(addr),
+          )
           if (outcome === 'applied') noteDurableEnv(env.replica, env.envSeq)
         } catch (err) {
           // A bad/out-of-order op: skip it — the cache row was not written, so
@@ -884,6 +955,27 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
             if (Array.isArray(versions) && versions.includes(REJECT_VERSION)) gids.push(gid)
           }
           if (gids.length > 0) onRejections?.(gids)
+          return
+        }
+        if (msg?.type === 'v3_rejections') {
+          // v3: verdicts keyed by the outer envelope address, before the stream.
+          if (!isV3) return
+          const known = new Set()
+          for (const [addr, versions] of Object.entries(msg.rejected ?? {})) {
+            if (!Array.isArray(versions) || !versions.includes(REJECT_VERSION)) continue
+            known.add(addr)
+            if (!skipAddrs.has(addr)) {
+              skipAddrs.add(addr)
+              addRejectedGid(docId, envRejectKey(addr)).catch((err) =>
+                console.error('[sync-client] verdict not remembered:', err),
+              )
+            }
+          }
+          // Verdicts this device holds that the server has not recorded (made
+          // offline, and never re-validated once skipped): report them once.
+          for (const addr of localRejectAddrs) {
+            if (!known.has(addr)) sendRejectOp(addr)
+          }
           return
         }
         if (msg?.type === 'sync_done') {
@@ -1131,8 +1223,17 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    * @param {string} gid
    */
   function reject(gid) {
-    if (isV3) return
-    if (!gid || !ws || ws.readyState !== 1) return
+    if (!gid) return
+    if (isV3) {
+      // v3 verdicts name the outer envelope the op arrived in, not the inner
+      // unit id the engine reports.
+      const addr = innerToAddr.get(String(gid))
+      if (!addr) return
+      rememberRejection(addr)
+      sendRejectOp(addr)
+      return
+    }
+    if (!ws || ws.readyState !== 1) return
     const payload = new TextEncoder().encode(
       JSON.stringify({ type: 'reject_op', gid: String(gid), version: REJECT_VERSION }),
     )
@@ -1241,6 +1342,9 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    */
   async function bootstrap() {
     setStatus('connecting')
+    // Durable v3 verdicts first: cache replay and the tail both need the skip
+    // list before they apply anything.
+    await loadLocalRejections()
     // Snapshot bootstrap first: a v3 client with a restore callback tries the
     // newest compatible snapshot, then connects with `since` = its floors so
     // only the tail streams. A failure falls back to the cache-replay path.
@@ -1281,9 +1385,21 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         try {
           // The op is already in the cache, so replay skips re-caching
           // (mergeAndAccount(cache=false)).
-          const outcome = mergeAndAccount(payload, false)
           const envReplica = row?.envReplica
           const envSeq = row?.envSeq
+          if (isV3 && typeof envReplica === 'number' && typeof envSeq === 'number') {
+            // Remember where this cached row came from: if it is rejected later
+            // in this session (a validator reconsidering it), reject() needs the
+            // envelope address to persist and report the verdict.
+            const innerId = groupIdOf(payload)
+            if (innerId) innerToAddr.set(innerId, `${envReplica}:${envSeq}`)
+          }
+          const useSkip =
+            isV3 &&
+            typeof envReplica === 'number' &&
+            typeof envSeq === 'number' &&
+            skipAddrs.has(`${envReplica}:${envSeq}`)
+          const outcome = mergeAndAccount(payload, false, undefined, useSkip)
           if (isV3 && outcome === 'applied' && typeof envReplica === 'number' && typeof envSeq === 'number') {
             noteDurableEnv(envReplica, envSeq)
           }

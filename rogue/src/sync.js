@@ -218,6 +218,7 @@ export function nodeSpan(rope, node) {
 /**
  * @typedef {{
  *   mergeOp: (payload: Uint8Array) => ApplyOutcome,
+ *   skipOp: (payload: Uint8Array) => ApplyOutcome,
  *   undo: () => void,
  *   redo: () => void,
  *   beginLoad: () => void,
@@ -1660,8 +1661,14 @@ export async function createRogueNode({
     onRejectOps?.([key]);
   }
 
-  /** Applied groups, sorted by (seq, replica) for v2 / (rank, replica, seq) for v3 — the fold order. */
-  let appliedGroups = /** @type {{ gid: Gid, payload: Uint8Array }[]} */ ([]);
+  /** Does the active engine fold a rejected unit as a contentless ghost
+   *  (`skip`)? v3 does; v2 drops rejected ops instead. */
+  const canSkip = typeof crdt.skip === 'function';
+
+  /** Applied groups, sorted by (seq, replica) for v2 / (rank, replica, seq) for v3 — the fold order.
+   *  `skip` marks a v3 unit whose content was rejected: it is in the engine's
+   *  event graph only (a ghost), so replays must skip-fold it too. */
+  let appliedGroups = /** @type {{ gid: Gid, payload: Uint8Array, skip?: boolean }[]} */ ([]);
 
   /** Total payload bytes in appliedGroups, maintained so stats() stays O(1). */
   let appliedBytes = 0;
@@ -1673,11 +1680,17 @@ export async function createRogueNode({
   let maxGid = /** @type {Gid | null} */ (null);
 
   /** Record an applied group so the fold can re-merge it later. Idempotent.
-   *  @param {Gid} gid @param {Uint8Array} payload */
-  function trackApplied(gid, payload) {
+   *  @param {Gid} gid @param {Uint8Array} payload @param {boolean} [skip] */
+  function trackApplied(gid, payload, skip = false) {
     const key = gidKey(gid);
-    if (appliedKeys.has(key)) return;
-    appliedGroups.push({ gid, payload });
+    if (appliedKeys.has(key)) {
+      if (skip) {
+        const g = appliedGroups.find((x) => gidKey(x.gid) === key);
+        if (g) g.skip = true;
+      }
+      return;
+    }
+    appliedGroups.push(skip ? { gid, payload, skip: true } : { gid, payload });
     appliedBytes += payload.byteLength;
     appliedKeys.add(key);
     if (!maxGid || cmpGid(gid, maxGid) > 0) maxGid = gid;
@@ -1778,13 +1791,16 @@ export async function createRogueNode({
    *   and render in that order rather than re-entering the out-of-order path.
    * @returns {ApplyOutcome}
    */
-  function applyOp(payload, forceHead = false) {
+  function applyOp(payload, forceHead = false, skip = false) {
     // Drain pending local edits before merging a remote op (see drainLocal).
     drainLocal();
 
     const gid = gidOf(payload);
     const key = gidKey(gid);
-    if (rejected.has(key)) {
+    // A v3 engine folds a rejected unit as a ghost (see plan-v3-rejections), so
+    // a known verdict means "skip-fold", not "drop".
+    if (rejected.has(key) && canSkip) skip = true;
+    if (rejected.has(key) && !skip) {
       // Keep the bytes. A verdict is a hint, not a deletion: if this document
       // does not validate without the op, `endLoad` merges it back — which it
       // can only do if the payload is here.
@@ -1804,7 +1820,23 @@ export async function createRogueNode({
     /** @type {ApplyOutcome} */
     let outcome = 'applied'
 
-    if (atHead) {
+    if (atHead && skip && canSkip) {
+      // Known rejection (or a payload the caller knows was rejected): fold it
+      // as a contentless ghost — its event id/rank enter the fold so deps and
+      // the canonical order survive, with no text and no render/validation.
+      const prevMax = maxGid;
+      const skippedOk = crdt.skip(payload);
+      if (!skippedOk) {
+        const err = engine.readCrdtError?.();
+        console.error("[sync] could not skip-fold op", gid, err);
+        onError?.(err ?? { type: -1, name: "skip_failed" });
+        maxGid = prevMax;
+        return 'rejected';
+      }
+      trackApplied(gid, payload, true);
+      // The ghost event may be the dependency a parked op was waiting for.
+      if (!loading && !booting && drainParked()) dom.fullRender();
+    } else if (atHead) {
       // Merge the incoming op. 0 → park (dependency missing); -1 → drop
       // (permanently malformed: group_id doesn't match its ops).
       const merged = crdt.merge(payload);
@@ -1845,11 +1877,20 @@ export async function createRogueNode({
       if (rejectedOp) {
         crdt.revertTail(1);
         rejectOp(key);
-        appliedKeys.delete(key);
-        untrackLast();
-        maxGid = prevMax;
-        // Validation reverted it: the op is in the store but not in the document.
-        outcome = 'rejected'
+        if (canSkip && crdt.skip(payload)) {
+          // v3: the content is rejected, but the event stays in the fold as a
+          // ghost so later deps on it and the next seq from this replica still
+          // line up. It counts as applied (in the cache, on the floor); only
+          // its content is gone.
+          trackApplied(gid, payload, true);
+          outcome = 'applied';
+        } else {
+          appliedKeys.delete(key);
+          untrackLast();
+          maxGid = prevMax;
+          // Validation reverted it: the op is in the store but not in the document.
+          outcome = 'rejected'
+        }
       }
 
       // Incoming op may have unblocked parked ops — drain them (full render if any
@@ -1861,7 +1902,7 @@ export async function createRogueNode({
       // and re-played — the head stays put. Capture the tail's region while
       // DOM/rope/CRDT still agree, revert the tail in place, restore the head into
       // that region, then replay the incoming op + tail through the at-head path.
-      trackApplied(gid, payload);
+      trackApplied(gid, payload, skip);
       appliedGroups.sort((a, b) => cmpGid(a.gid, b.gid));
       const idx = appliedGroups.findIndex(
         (g) => g.gid.replica === gid.replica && g.gid.seq === gid.seq,
@@ -1894,8 +1935,11 @@ export async function createRogueNode({
       // The replayed returns are discarded on purpose — what matters to the caller
       // is the *incoming* op's fate, derived below. Reporting the replay's success
       // was the bug: an op that parked during the fold was claimed as applied.
-      for (const g of replay) applyOp(g.payload);
-      outcome = rejected.has(key) ? 'rejected' : appliedKeys.has(key) ? 'applied' : 'parked'
+      for (const g of replay) applyOp(g.payload, false, g.skip === true);
+      // A ghost that also carries a verdict is still applied (in the fold); a
+      // v2 rejected op never reaches appliedKeys, so the original precedence
+      // for v2 is unchanged.
+      outcome = !appliedKeys.has(key) && rejected.has(key) ? 'rejected' : appliedKeys.has(key) ? 'applied' : 'parked'
 
       const drained = !booting && drainParked();
       if (!loading && drained) dom.fullRender();
@@ -1932,13 +1976,13 @@ export async function createRogueNode({
     // unwinds — so walk it as stored. Sorting by gid would break the 1:1
     // correspondence with the CRDT's `group_order` once dependent ops have been
     // parked or replayed (application order is not gid order).
-    /** @type {{ gid: Gid, payload: Uint8Array }[]} */
+    /** @type {{ gid: Gid, payload: Uint8Array, skip?: boolean }[]} */
     const popped = [];
-    /** @type {{ gid: Gid, payload: Uint8Array } | null} */
+    /** @type {{ gid: Gid, payload: Uint8Array, skip?: boolean } | null} */
     let dirty = null;
 
     while (appliedGroups.length > 0) {
-      const g = /** @type {{ gid: Gid, payload: Uint8Array }} */ (untrackLast());
+      const g = /** @type {{ gid: Gid, payload: Uint8Array, skip?: boolean }} */ (untrackLast());
       const reverted = crdt.revertTail(1);
       appliedKeys.delete(gidKey(g.gid));
       popped.push(g);
@@ -1976,11 +2020,21 @@ export async function createRogueNode({
     // already applied, so they merge/validate/render in their original order.
     dom.forceFullRender();
     popped.reverse();
-    if (dirty) popped.shift();
+    // v3 folds the boundary op as a ghost instead of dropping it: its event id
+    // must stay in the fold so deps and the next seq still line up, even though
+    // its content is rejected. v2 drops it.
+    const skipDirty = canSkip && dirty !== null;
+    if (dirty && !canSkip) popped.shift();
 
     booting = true;
     try {
-      for (const g of popped) applyOp(g.payload, true);
+      for (const g of popped) {
+        const isDirty =
+          dirty !== null && g.gid.replica === dirty.gid.replica && g.gid.seq === dirty.gid.seq;
+        // Keep a group's own skip flag: a skip-set ghost replayed as content
+        // would re-apply rejected bytes (or be rejected a second time).
+        applyOp(g.payload, true, g.skip === true || (skipDirty && isDirty));
+      }
       // The tail is replayed in order, so appliedGroups is gid-sorted again; only
       // now is it safe to drain (a drain can reorder application order).
       if (drainParked()) dom.fullRender();
@@ -2075,6 +2129,17 @@ export async function createRogueNode({
         return 'deferred';
       }
       return applyOp(payload);
+    },
+
+    /** Fold a payload the server or another client rejected as a contentless
+     *  ghost (v3 only; the v2 engine has no ghost — rejected ops are dropped by
+     *  the skip set instead). No validation and no render: the event keeps its
+     *  place in the fold so later deps and the canonical order still work.
+     *  @param {Uint8Array} payload
+     *  @returns {ApplyOutcome} */
+    skipOp(payload) {
+      if (!canSkip) return applyOp(payload);
+      return applyOp(payload, false, true);
     },
 
     /** Add verdicts recorded by the server (or by another client) to the skip
