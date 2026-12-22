@@ -46,7 +46,7 @@ const REJECTED = 'rejected'
 // a new engine must be allowed to look again — a stricter-then-fixed validator
 // should not keep an op hidden for ever. Stored with each row and compared on
 // read; stale rows are simply ignored.
-export const REJECT_VERSION = '0.8.3'
+export const REJECT_VERSION = '0.8.4'
 
 /** @type {Promise<IDBDatabase> | null} */
 let dbPromise = null
