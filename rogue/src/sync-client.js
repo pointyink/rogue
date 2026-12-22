@@ -1387,6 +1387,13 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
           // (mergeAndAccount(cache=false)).
           const envReplica = row?.envReplica
           const envSeq = row?.envSeq
+          if (isV3 && typeof envReplica === 'number' && typeof envSeq === 'number') {
+            // Remember where this cached row came from: if it is rejected later
+            // in this session (a validator reconsidering it), reject() needs the
+            // envelope address to persist and report the verdict.
+            const innerId = groupIdOf(payload)
+            if (innerId) innerToAddr.set(innerId, `${envReplica}:${envSeq}`)
+          }
           const useSkip =
             isV3 &&
             typeof envReplica === 'number' &&

@@ -2031,7 +2031,9 @@ export async function createRogueNode({
       for (const g of popped) {
         const isDirty =
           dirty !== null && g.gid.replica === dirty.gid.replica && g.gid.seq === dirty.gid.seq;
-        applyOp(g.payload, true, skipDirty && isDirty);
+        // Keep a group's own skip flag: a skip-set ghost replayed as content
+        // would re-apply rejected bytes (or be rejected a second time).
+        applyOp(g.payload, true, g.skip === true || (skipDirty && isDirty));
       }
       // The tail is replayed in order, so appliedGroups is gid-sorted again; only
       // now is it safe to drain (a drain can reorder application order).

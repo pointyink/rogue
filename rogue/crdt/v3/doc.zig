@@ -2697,6 +2697,10 @@ pub const Doc = struct {
             for (snap.hist_replica) |r| {
                 if (r == replica) return error.ReplicaAlreadyUsed;
             }
+            // A rejected (ghost) event also occupies its replica's seq space.
+            for (snap.skip_replica) |r| {
+                if (r == replica) return error.ReplicaAlreadyUsed;
+            }
         }
         const ns = if (snap.author == replica) snap.next_seq else 1;
         return restoreSnapshot(allocator, snap, replica, ns);
@@ -2732,6 +2736,14 @@ pub const Doc = struct {
         };
         for (snap.version) |v| if (v.replica == replica) {
             max = @max(max, v.seq);
+        };
+        // Skipped (ghost) events occupy the replica's seq space too: an insert
+        // run consumes skip_len seqs. Ignoring them would let a resuming
+        // replica re-mint a seq the fold already holds as a ghost, and the new
+        // op would be silently dropped as redelivery.
+        for (snap.skip_replica, 0..) |r, i| if (r == replica) {
+            const run: u64 = @as(u64, snap.skip_seq[i]) + @max(snap.skip_len[i], 1) - 1;
+            if (run <= std.math.maxInt(u32)) max = @max(max, @as(u32, @intCast(run)));
         };
         return max;
     }
@@ -2774,7 +2786,10 @@ pub const Doc = struct {
         for (snap.seq) |q| max_seq = @max(max_seq, q);
         for (snap.version) |v| max_seq = @max(max_seq, v.seq);
         for (snap.hist_seq) |q| max_seq = @max(max_seq, q);
-        for (snap.skip_seq) |q| max_seq = @max(max_seq, q);
+        for (snap.skip_seq, 0..) |q, i| {
+            const run: u64 = @as(u64, q) + @max(snap.skip_len[i], 1) - 1;
+            max_seq = @max(max_seq, run);
+        }
         doc.restored_max_seq = max_seq;
 
         try doc.reserveSlots(snap.rank.len);
@@ -5455,4 +5470,37 @@ test "loadHistory accepts a snapshot with a skipped event and unwinds it" {
     try expectRender(&restored, "a");
     try std.testing.expectEqual(@as(u32, 1), try restored.unapply(1)); // the insert
     try expectRender(&restored, "");
+}
+
+test "resuming restore as a replica whose only event is a skipped insert run resumes past its seqs" {
+    var writer = try Doc.init(std.testing.allocator, 1, 64);
+    defer writer.deinit();
+    const op_a = try writer.localInsert(0, &[_]u16{'a'});
+    var writer2 = try Doc.init(std.testing.allocator, 2, 64);
+    defer writer2.deinit();
+    const op_b = try writer2.localInsert(0, &[_]u16{ 'x', 'y', 'z' }); // seq 1, len 3
+    try std.testing.expectEqual(@as(u32, 1), op_b.id.seq);
+    try std.testing.expectEqual(@as(usize, 3), op_b.text.len);
+
+    var doc = try Doc.init(std.testing.allocator, 9, 64);
+    defer doc.deinit();
+    _ = try doc.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    try std.testing.expectEqual(@as(u32, 1), try doc.skipUnit(MultiOp.init(&.{.{ .insert = op_b }})));
+
+    var snap = try doc.snapshotAlloc(std.testing.allocator);
+    defer snap.deinit();
+
+    // Strict restore still refuses a replica that only appears as a ghost.
+    try std.testing.expectError(error.ReplicaAlreadyUsed, Doc.fromSnapshot(std.testing.allocator, &snap, 2));
+
+    // Resuming restore as replica 2 must resume past the whole skipped run
+    // (seqs 1..3), or the next local op would collide with the ghost and be
+    // dropped as redelivery.
+    var restored = try Doc.fromSnapshotResuming(std.testing.allocator, &snap, 2);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(u32, 4), restored.next_seq);
+    const next = try restored.localInsert(1, &[_]u16{'q'});
+    try std.testing.expectEqual(@as(u16, 2), next.id.replica);
+    try std.testing.expectEqual(@as(u32, 4), next.id.seq);
+    try std.testing.expectEqual(@as(u32, 2), restored.visibleLength());
 }

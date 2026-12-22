@@ -613,6 +613,35 @@ describe('v3 snapshot bootstrap', () => {
     expect(re[1]).toEqual({ type: 'reject_op', gid: '5:1', version: expect.any(String) })
   })
 
+  it('a cached row rejected later maps its inner id to its envelope address', async () => {
+    vi.mocked(cachedRows).mockResolvedValueOnce([
+      { payload: v3Body(9, 7), own: false, acked: true, format: 'v3', envReplica: 5, envSeq: 2 },
+    ])
+    const mergeOp = vi.fn((/** @type {Uint8Array} */ _p) => /** @type {'applied'} */ ('applied'))
+    const client = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp,
+      getToken: () => Promise.resolve('tok'),
+      format: /** @type {'v3'} */ ('v3'),
+      replicaId: 4,
+      persist: true,
+    })
+    await vi.waitFor(() => expect(mergeOp).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+
+    // The node later rejects the cached unit (inner id 9:7).
+    client.reject('9:7')
+    expect(addRejectedGid).toHaveBeenCalledWith('doc-v3', 'env:5:2')
+    const sent = ws.sent
+      .filter((f) => new DataView(f.buffer, f.byteOffset).getUint16(0, true) === DISC_JSON)
+      .map((f) => JSON.parse(new TextDecoder().decode(f.subarray(6))))
+      .filter((m) => m.type === 'reject_op')
+    expect(sent).toEqual([{ type: 'reject_op', gid: '5:2', version: expect.any(String) }])
+  })
+
   it('saveSnapshot uploads the snapshot with contiguous durable floors', async () => {
     vi.stubGlobal('fetch', vi.fn(async (/** @type {string} */ url, /** @type {any} */ init = {}) => {
       if ((init.method ?? 'GET') === 'GET' && String(url).endsWith('/snapshots')) return { ok: true, json: async () => [] }
