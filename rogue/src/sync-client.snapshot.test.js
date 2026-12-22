@@ -471,6 +471,47 @@ describe('v3 snapshot bootstrap', () => {
     expect([...outbox.rows.values()][0].envSeq).toBeUndefined()
   })
 
+  it('an op sent between sync_state and sync_done queues behind the offline outbox', async () => {
+    // A previous session left three unsequenced rows in the outbox. On reload
+    // the fresh in-memory counters know nothing about them; a send between
+    // sync_state (which sets ownNextEnv) and sync_done (which replays the
+    // outbox) must not fast-path ahead of them.
+    for (const seq of [1, 2, 3]) {
+      outbox.rows.set(outbox.key('doc-v3', `4:${seq}`), {
+        docId: 'doc-v3',
+        id: `4:${seq}`,
+        payload: v3Body(4, seq, seq),
+        ts: seq,
+      })
+    }
+    const c = createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-v3',
+      docId: 'doc-v3',
+      mergeOp: () => /** @type {'applied'} */ ('applied'),
+      getToken: () => Promise.resolve('tok'),
+      format: /** @type {'v3'} */ ('v3'),
+      replicaId: 4,
+      persist: false,
+    })
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', replicas: { '4': { floor: 0, next: 1 } } })))
+    await tick()
+    c.send(v3Body(4, 4, 4))
+    await tick()
+    expect(ws.sent).toHaveLength(0) // nothing leaves ahead of the offline rows
+
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(4))
+    /** @param {Uint8Array} f */
+    const envSeqOf = (f) => new DataView(f.buffer, f.byteOffset + 6 + 8, 4).getUint32(0, true)
+    /** @param {Uint8Array} f */
+    const bodyOf = (f) => f.subarray(6 + 12)
+    expect(ws.sent.map(envSeqOf)).toEqual([1, 2, 3, 4])
+    for (let i = 0; i < 4; i++) expect(bodyOf(ws.sent[i])).toEqual(v3Body(4, i + 1, i + 1))
+  })
+
   it('saveSnapshot uploads the snapshot with contiguous durable floors', async () => {
     vi.stubGlobal('fetch', vi.fn(async (/** @type {string} */ url, /** @type {any} */ init = {}) => {
       if ((init.method ?? 'GET') === 'GET' && String(url).endsWith('/snapshots')) return { ok: true, json: async () => [] }
