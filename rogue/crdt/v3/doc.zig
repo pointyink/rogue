@@ -5493,6 +5493,29 @@ test "resuming restore as a replica whose only event is a skipped insert run res
     // Strict restore still refuses a replica that only appears as a ghost.
     try std.testing.expectError(error.ReplicaAlreadyUsed, Doc.fromSnapshot(std.testing.allocator, &snap, 2));
 
+    // ... including when a later event from another replica supersedes the
+    // ghost, so replica 2 is no longer a frontier head and appears in no node,
+    // history or version entry — only in the skip records.
+    var writer3 = try Doc.init(std.testing.allocator, 3, 64);
+    defer writer3.deinit();
+    _ = try writer3.apply(MultiOp.init(&.{.{ .insert = op_a }}));
+    _ = try writer3.apply(MultiOp.init(&.{.{ .insert = op_b }}));
+    const op_c = try writer3.localInsert(0, &[_]u16{'c'});
+    try std.testing.expectEqual(@as(u32, 1), try doc.apply(MultiOp.init(&.{.{ .insert = op_c }})));
+    var snap2 = try doc.snapshotAlloc(std.testing.allocator);
+    defer snap2.deinit();
+    var ghost_only = false;
+    for (snap2.skip_replica) |r| {
+        if (r == 2) ghost_only = true;
+    }
+    try std.testing.expect(ghost_only);
+    var in_version = false;
+    for (snap2.version) |v| {
+        if (v.replica == 2) in_version = true;
+    }
+    try std.testing.expect(!in_version);
+    try std.testing.expectError(error.ReplicaAlreadyUsed, Doc.fromSnapshot(std.testing.allocator, &snap2, 2));
+
     // Resuming restore as replica 2 must resume past the whole skipped run
     // (seqs 1..3), or the next local op would collide with the ghost and be
     // dropped as redelivery.
