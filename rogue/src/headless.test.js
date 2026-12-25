@@ -146,6 +146,68 @@ describe('headless editor', () => {
       ed.destroy()
     }
   })
+
+  // The hosted MCP engine can be handed a v2 or a v3 document. The v3 engine
+  // uses a different op/event shape, so pin the same headless surface on it.
+  describe('v3 format', () => {
+    it('appends, replaces and validates HTML', async () => {
+      const ed = await createHeadlessEditor({ replicaId: 1, format: 'v3' })
+      try {
+        expect((await ed.appendHtml('<p>Hello, v3 agent</p>')).ok).toBe(true)
+        expect(ed.getHtml()).toBe('<p>Hello, v3 agent</p>')
+        expect(ed.assertConsistent()).toEqual({
+          ok: true,
+          crdt: '<p>Hello, v3 agent</p>',
+          dom: '<p>Hello, v3 agent</p>',
+        })
+
+        expect((await ed.setHtml('<p>replaced</p>')).ok).toBe(true)
+        expect(ed.getHtml()).toBe('<p>replaced</p>')
+
+        // Same round-trip gate as v2: malformed HTML changes nothing.
+        expect((await ed.appendHtml('<p>bad<div>nested</div></p>')).ok).toBe(false)
+        expect(ed.getHtml()).toBe('<p>replaced</p>')
+      } finally {
+        ed.destroy()
+      }
+    })
+
+    it('syncs edits between two v3 replicas and converges', async () => {
+      const a = await createHeadlessEditor({ replicaId: 1, format: 'v3' })
+      const b = await createHeadlessEditor({ replicaId: 2, format: 'v3' })
+      try {
+        a.subscribe((/** @type {Uint8Array} */ p) => b.mergeOp(p))
+        b.subscribe((/** @type {Uint8Array} */ p) => a.mergeOp(p))
+
+        await a.appendHtml('<p>from A</p>')
+        expect(b.getHtml()).toBe('<p>from A</p>')
+
+        await b.appendHtml('<p>from B</p>')
+        expect(a.getHtml()).toBe('<p>from A</p><p>from B</p>')
+        expect(a.assertConsistent().ok).toBe(true)
+        expect(b.assertConsistent().ok).toBe(true)
+      } finally {
+        a.destroy()
+        b.destroy()
+      }
+    })
+
+    it('undo and redo step through its own v3 edits', async () => {
+      const ed = await createHeadlessEditor({ replicaId: 1, format: 'v3' })
+      try {
+        await ed.appendHtml('<p>one</p>')
+        await ed.appendHtml('<p>two</p>')
+        ed.undo()
+        expect(ed.getHtml()).toBe('<p>one</p>')
+        ed.undo()
+        expect(ed.getHtml()).toBe('')
+        ed.redo()
+        expect(ed.getHtml()).toBe('<p>one</p>')
+      } finally {
+        ed.destroy()
+      }
+    })
+  })
 })
 
 describe('roundTripHtml', () => {
