@@ -30,11 +30,12 @@ export function parse5ValidHtml(html: string, context?: Element): boolean;
  * Pass `doc`/`win`/`element` to bind an existing jsdom (e.g. the MCP server owns
  * the jsdom + sync client); otherwise a fresh jsdom is created.
  *
- * @param {{ replicaId?: number, onCommit?: (payload: Uint8Array) => void, doc?: Document, win?: Window, element?: HTMLElement, opaqueNode?: import('./dom_rope.js').OpaqueNode }} [options]
+ * @param {{ replicaId?: number, format?: 'v2' | 'v3', onCommit?: (payload: Uint8Array) => void, doc?: Document, win?: Window, element?: HTMLElement, opaqueNode?: import('./dom_rope.js').OpaqueNode }} [options]
  * @returns {Promise<HeadlessEditor>}
  */
-export function createHeadlessEditor({ replicaId, onCommit, doc, win, element, opaqueNode }?: {
+export function createHeadlessEditor({ replicaId, format, onCommit, doc, win, element, opaqueNode }?: {
     replicaId?: number;
+    format?: "v2" | "v3";
     onCommit?: (payload: Uint8Array) => void;
     doc?: Document;
     win?: Window;
