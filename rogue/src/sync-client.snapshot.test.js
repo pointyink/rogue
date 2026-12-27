@@ -159,8 +159,6 @@ describe('v3 snapshot bootstrap', () => {
       ],
       blobs: { s2: [1, 2, 3] },
     })
-    vi.mocked(cachedRows).mockResolvedValue([{ payload: new Uint8Array([9]), own: false, acked: true, format: 'v3', envReplica: 9, envSeq: 1 }])
-    vi.mocked(maxEnvSeqPerReplica).mockResolvedValue({ 9: 1 })
     const restoreSnapshot = vi.fn(() => true)
     const mergeOp = vi.fn(() => /** @type {'applied'} */ ('applied'))
     const onReady = vi.fn()
@@ -193,11 +191,8 @@ describe('v3 snapshot bootstrap', () => {
     await vi.waitFor(() => expect(onReady).toHaveBeenCalled())
   })
 
-  it('falls back to cache replay when snapshot fetch/restore fails', async () => {
-    stubSnapshotFetch({ list: [meta({ id: 'bad' })] }) // blob missing -> 404
-    const cached = new Uint8Array([7, 7])
-    vi.mocked(cachedRows).mockResolvedValue([{ payload: cached, own: false, acked: true, format: 'v3', envReplica: 9, envSeq: 1 }])
-    vi.mocked(maxEnvSeqPerReplica).mockResolvedValue({ 9: 1 })
+  it('falls back to a cold load when the snapshot fetch fails (empty cache)', async () => {
+    const { calls } = stubSnapshotFetch({ list: [meta({ id: 'bad' })] }) // blob missing -> 404
     const restoreSnapshot = vi.fn(() => true)
     const mergeOp = vi.fn(() => /** @type {'applied'} */ ('applied'))
 
@@ -214,10 +209,13 @@ describe('v3 snapshot bootstrap', () => {
     })
 
     await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    // The probe was made (cold cache) and the snapshot was rejected, so the
+    // client connects without floors and streams the history.
+    expect(calls.some((c) => c.url.endsWith('/snapshots'))).toBe(true)
     expect(restoreSnapshot).not.toHaveBeenCalled()
-    expect(mergeOp).toHaveBeenCalledWith(cached)
+    expect(mergeOp).not.toHaveBeenCalled()
     expect(client.snapshotUsed()).toBeNull()
-    expect(FakeWebSocket.instances[0].url).toContain(`since=${encodeURIComponent('{"9":1}')}`)
+    expect(FakeWebSocket.instances[0].url).not.toContain('since=')
   })
 
   it('tries older snapshots when a newer one fails to restore', async () => {
@@ -688,7 +686,7 @@ describe('v3 snapshot bootstrap', () => {
   })
 })
 
-describe('snapshotBootstrap option and local-first open (v3)', () => {
+describe('warm-cache probe skip and local-first open (v3)', () => {
   const baseOpts = {
     wsUrl: 'wss://sync.example.com/ws/doc-v3',
     docId: 'doc-v3',
@@ -698,29 +696,33 @@ describe('snapshotBootstrap option and local-first open (v3)', () => {
     persist: true,
   }
 
-  it('skips the snapshot REST probe when snapshotBootstrap is false', async () => {
+  it('a warm cache skips the snapshot REST probe and plays from the cache', async () => {
     const { calls } = stubSnapshotFetch({ list: [meta({ id: 's1' })], blobs: { s1: [1] } })
+    vi.mocked(cachedRows).mockResolvedValue([{ payload: new Uint8Array([9]), own: false, acked: true, format: 'v3', envReplica: 9, envSeq: 1 }])
+    vi.mocked(maxEnvSeqPerReplica).mockResolvedValue({ 9: 1 })
     const restoreSnapshot = vi.fn(() => true)
+    const mergeOp = vi.fn(() => /** @type {'applied'} */ ('applied'))
     const onLocalReady = vi.fn()
     const onReady = vi.fn()
 
     const client = createSyncClient({
       ...baseOpts,
-      mergeOp: () => 'applied',
+      mergeOp,
       snapshot: () => new Uint8Array([1]),
       restoreSnapshot,
-      snapshotBootstrap: false,
       localFirst: true,
       onLocalReady,
       onReady,
     })
 
     await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    // Local content exists: no probe, no snapshot fetch, no restore.
     expect(calls).toHaveLength(0)
     expect(restoreSnapshot).not.toHaveBeenCalled()
+    expect(mergeOp).toHaveBeenCalled()
     expect(client.snapshotUsed()).toBeNull()
-    // No local doc (empty cache): localReady waits for sync.
-    expect(onLocalReady).not.toHaveBeenCalled()
+    expect(onLocalReady).toHaveBeenCalledTimes(1)
+    expect(FakeWebSocket.instances[0].url).toContain(`since=${encodeURIComponent('{"9":1}')}`)
     const ws = FakeWebSocket.instances[0]
     ws.open()
     ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', epoch: 0, replicas: {} })))

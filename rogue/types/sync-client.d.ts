@@ -2,7 +2,7 @@
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, localFirst, onLocalReady, snapshotBootstrap, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format, replicaId, persist, snapshot, restoreSnapshot, skipOp }: SyncClientOptions): SyncClient;
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, localFirst, onLocalReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format, replicaId, persist, snapshot, restoreSnapshot, skipOp }: SyncClientOptions): SyncClient;
 export type ApplyOutcome = "applied" | "parked" | "rejected" | "deferred";
 /**
  * `persist` defaults to true: every merged op is appended to the IndexedDB doc
@@ -19,10 +19,9 @@ export type SyncStatus = "connecting" | "connected" | "disconnected";
  * go through the outbox and are replayed at `sync_done`, the same path as
  * editing while disconnected.
  *
- * `snapshotBootstrap` (default true) gates the snapshot REST probe. Hosts that
- * do not use snapshots (the app, while snapshots are dormant) pass false: it
- * costs one round trip (and a token fetch) before the socket opens, on every
- * load.
+ * Snapshots are probed only when the local cache is empty (a cold load): a
+ * warm cache is replayed directly and the socket streams the tail, so a load
+ * that has local content never pays the snapshot REST round trip.
  */
 export type SyncClientOptions = {
     wsUrl: string;
@@ -33,7 +32,6 @@ export type SyncClientOptions = {
     onReady?: () => void;
     localFirst?: boolean;
     onLocalReady?: () => void;
-    snapshotBootstrap?: boolean;
     onSyncStart?: (bytes: number) => void;
     onProgress?: (progress: number) => void;
     onCommentChanged?: (info: {

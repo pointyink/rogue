@@ -127,7 +127,6 @@ function frameVariable(disc, payload) {
  *   onReady?: () => void,
  *   localFirst?: boolean,
  *   onLocalReady?: () => void,
- *   snapshotBootstrap?: boolean,
  *   onSyncStart?: (bytes: number) => void,
  *   onProgress?: (progress: number) => void,
  *   onCommentChanged?: (info: { comment_id: string, op: string }) => void,
@@ -152,10 +151,9 @@ function frameVariable(disc, payload) {
  * go through the outbox and are replayed at `sync_done`, the same path as
  * editing while disconnected.
  *
- * `snapshotBootstrap` (default true) gates the snapshot REST probe. Hosts that
- * do not use snapshots (the app, while snapshots are dormant) pass false: it
- * costs one round trip (and a token fetch) before the socket opens, on every
- * load.
+ * Snapshots are probed only when the local cache is empty (a cold load): a
+ * warm cache is replayed directly and the socket streams the tail, so a load
+ * that has local content never pays the snapshot REST round trip.
  *
  * @typedef {{
  *   send: (payload: Uint8Array) => void,
@@ -178,7 +176,7 @@ const WS_PROTOCOL = 'rogue.jwt'
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, localFirst = false, onLocalReady, snapshotBootstrap = true, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format = 'v2', replicaId, persist = true, snapshot, restoreSnapshot, skipOp }) {
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, localFirst = false, onLocalReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format = 'v2', replicaId, persist = true, snapshot, restoreSnapshot, skipOp }) {
   const isV3 = format === 'v3'
   if (isV3 && !Number.isInteger(replicaId)) throw new Error('v3 sync-client requires replicaId')
   /** @param {Uint8Array} payload @returns {string | null} */
@@ -1308,7 +1306,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    * @returns {Promise<boolean>}
    */
   async function restoreFromSnapshot() {
-    if (!isV3 || !snapshotBootstrap || typeof restoreSnapshot !== 'function') return false
+    if (!isV3 || typeof restoreSnapshot !== 'function') return false
     // Ephemeral rooms have no sync.docs row / snapshot table; don't probe REST.
     if (docId.startsWith('demo_') || docId.startsWith('file_')) return false
     let list
@@ -1380,14 +1378,32 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     // Durable v3 verdicts first: cache replay and the tail both need the skip
     // list before they apply anything.
     await loadLocalRejections()
-    // Snapshot bootstrap first: a v3 client with a restore callback tries the
-    // newest compatible snapshot, then connects with `since` = its floors so
-    // only the tail streams. A failure falls back to the cache-replay path.
-    const fromSnapshot = await restoreFromSnapshot()
     if (!persist) {
+      // A server-side replica never has a local cache: try a snapshot directly.
+      const fromSnapshot = await restoreFromSnapshot()
       noteLocalDoc(fromSnapshot)
       connect()
       return
+    }
+    // Read the local cache before considering a snapshot. A warm cache is the
+    // most local source and the fastest load, so the snapshot REST probe (one
+    // round trip, plus the token it needs) is only worth paying when nothing
+    // is cached — a cold load, where a snapshot is the difference between
+    // streaming history and restoring it. Every warm load skips the probe.
+    let rows = /** @type {Awaited<ReturnType<typeof cachedRows>>} */ ([])
+    try {
+      rows = await cachedRows(docId)
+    } catch (err) {
+      // A failed read is treated as an empty cache: fall through to the
+      // snapshot probe and the socket, which can still rebuild the doc.
+      console.error('[sync-client] cache load failed:', err)
+    }
+    let fromSnapshot = false
+    if (rows.length === 0) {
+      // Snapshot bootstrap: a v3 client with a restore callback tries the
+      // newest compatible snapshot, then connects with `since` = its floors so
+      // only the tail streams. A failure falls back to the normal load.
+      fromSnapshot = await restoreFromSnapshot()
     }
     if (!fromSnapshot) {
       // What we already have, per replica, before `connect` asks for the rest.
@@ -1402,8 +1418,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     // all fail (corrupt cache) must not unlock the editor onto an empty render.
     let appliedCount = 0
     try {
-      const rows = fromSnapshot ? [] : await cachedRows(docId)
-      const cached = rows.map((r) => r.payload)
+      const cached = fromSnapshot ? [] : rows.map((r) => r.payload)
       if (cached.length > 0) {
         let cacheBytes = 0
         for (const payload of cached) {
