@@ -125,6 +125,8 @@ function frameVariable(disc, payload) {
  *   getToken: () => Promise<string>,
  *   onStatus?: (status: SyncStatus) => void,
  *   onReady?: () => void,
+ *   localFirst?: boolean,
+ *   onLocalReady?: () => void,
  *   onSyncStart?: (bytes: number) => void,
  *   onProgress?: (progress: number) => void,
  *   onCommentChanged?: (info: { comment_id: string, op: string }) => void,
@@ -141,6 +143,17 @@ function frameVariable(disc, payload) {
  *   restoreSnapshot?: (bytes: Uint8Array) => boolean,
  *   skipOp?: (payload: Uint8Array) => ApplyOutcome | void,
  * }} SyncClientOptions
+ *
+ * `localFirst` lets a host with a cached doc become usable without waiting for
+ * the server: after the local replay (doc cache or restored snapshot) the client
+ * calls `onLocalReady` (once per client) and then connects as usual. `onReady`
+ * still fires when the socket's initial sync completes; edits made in between
+ * go through the outbox and are replayed at `sync_done`, the same path as
+ * editing while disconnected.
+ *
+ * Snapshots are probed only when the local cache is empty (a cold load): a
+ * warm cache is replayed directly and the socket streams the tail, so a load
+ * that has local content never pays the snapshot REST round trip.
  *
  * @typedef {{
  *   send: (payload: Uint8Array) => void,
@@ -163,7 +176,7 @@ const WS_PROTOCOL = 'rogue.jwt'
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format = 'v2', replicaId, persist = true, snapshot, restoreSnapshot, skipOp }) {
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, localFirst = false, onLocalReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format = 'v2', replicaId, persist = true, snapshot, restoreSnapshot, skipOp }) {
   const isV3 = format === 'v3'
   if (isV3 && !Number.isInteger(replicaId)) throw new Error('v3 sync-client requires replicaId')
   /** @param {Uint8Array} payload @returns {string | null} */
@@ -1264,6 +1277,26 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     }
   }
 
+  let localReadyFired = false
+  /**
+   * Local-first open: if the doc cache (or a restored snapshot) already holds
+   * the document, tell the host it can unlock editing now. The socket still
+   * connects and syncs in the background; edits made before `sync_done` go
+   * through the outbox like any other offline edit. At most once per client.
+   * @param {boolean} hasLocalDoc
+   */
+  function noteLocalDoc(hasLocalDoc) {
+    if (!localFirst || localReadyFired || !hasLocalDoc) return
+    localReadyFired = true
+    try {
+      onLocalReady?.()
+    } catch (err) {
+      // A host callback (or the session's endLoad validation) must never
+      // strand the socket: sync still has to connect.
+      console.error('[sync-client] onLocalReady failed:', err)
+    }
+  }
+
   /**
    * Try to bootstrap from the newest snapshot this client can decode. Returns
    * true when the engine was restored (caller skips cache replay and connects
@@ -1345,13 +1378,32 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     // Durable v3 verdicts first: cache replay and the tail both need the skip
     // list before they apply anything.
     await loadLocalRejections()
-    // Snapshot bootstrap first: a v3 client with a restore callback tries the
-    // newest compatible snapshot, then connects with `since` = its floors so
-    // only the tail streams. A failure falls back to the cache-replay path.
-    const fromSnapshot = await restoreFromSnapshot()
     if (!persist) {
+      // A server-side replica never has a local cache: try a snapshot directly.
+      const fromSnapshot = await restoreFromSnapshot()
+      noteLocalDoc(fromSnapshot)
       connect()
       return
+    }
+    // Read the local cache before considering a snapshot. A warm cache is the
+    // most local source and the fastest load, so the snapshot REST probe (one
+    // round trip, plus the token it needs) is only worth paying when nothing
+    // is cached — a cold load, where a snapshot is the difference between
+    // streaming history and restoring it. Every warm load skips the probe.
+    let rows = /** @type {Awaited<ReturnType<typeof cachedRows>>} */ ([])
+    try {
+      rows = await cachedRows(docId)
+    } catch (err) {
+      // A failed read is treated as an empty cache: fall through to the
+      // snapshot probe and the socket, which can still rebuild the doc.
+      console.error('[sync-client] cache load failed:', err)
+    }
+    let fromSnapshot = false
+    if (rows.length === 0) {
+      // Snapshot bootstrap: a v3 client with a restore callback tries the
+      // newest compatible snapshot, then connects with `since` = its floors so
+      // only the tail streams. A failure falls back to the normal load.
+      fromSnapshot = await restoreFromSnapshot()
     }
     if (!fromSnapshot) {
       // What we already have, per replica, before `connect` asks for the rest.
@@ -1362,9 +1414,11 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         console.error('[sync-client] floor load failed:', err)
       }
     }
+    // Only a row that actually merged counts as a usable local doc: rows that
+    // all fail (corrupt cache) must not unlock the editor onto an empty render.
+    let appliedCount = 0
     try {
-      const rows = fromSnapshot ? [] : await cachedRows(docId)
-      const cached = rows.map((r) => r.payload)
+      const cached = fromSnapshot ? [] : rows.map((r) => r.payload)
       if (cached.length > 0) {
         let cacheBytes = 0
         for (const payload of cached) {
@@ -1400,6 +1454,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
             typeof envSeq === 'number' &&
             skipAddrs.has(`${envReplica}:${envSeq}`)
           const outcome = mergeAndAccount(payload, false, undefined, useSkip)
+          if (outcome === 'applied') appliedCount++
           if (isV3 && outcome === 'applied' && typeof envReplica === 'number' && typeof envSeq === 'number') {
             noteDurableEnv(envReplica, envSeq)
           }
@@ -1421,6 +1476,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     // in `send`, or a failed oplog write). Without this it would be replayed
     // into the doc on every load and never leave the machine.
     await reconcile()
+    noteLocalDoc(fromSnapshot || appliedCount > 0)
     connect()
   }
 
