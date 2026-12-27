@@ -1290,7 +1290,13 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   function noteLocalDoc(hasLocalDoc) {
     if (!localFirst || localReadyFired || !hasLocalDoc) return
     localReadyFired = true
-    onLocalReady?.()
+    try {
+      onLocalReady?.()
+    } catch (err) {
+      // A host callback (or the session's endLoad validation) must never
+      // strand the socket: sync still has to connect.
+      console.error('[sync-client] onLocalReady failed:', err)
+    }
   }
 
   /**
@@ -1392,10 +1398,11 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         console.error('[sync-client] floor load failed:', err)
       }
     }
-    let cachedCount = 0
+    // Only a row that actually merged counts as a usable local doc: rows that
+    // all fail (corrupt cache) must not unlock the editor onto an empty render.
+    let appliedCount = 0
     try {
       const rows = fromSnapshot ? [] : await cachedRows(docId)
-      cachedCount = rows.length
       const cached = rows.map((r) => r.payload)
       if (cached.length > 0) {
         let cacheBytes = 0
@@ -1432,6 +1439,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
             typeof envSeq === 'number' &&
             skipAddrs.has(`${envReplica}:${envSeq}`)
           const outcome = mergeAndAccount(payload, false, undefined, useSkip)
+          if (outcome === 'applied') appliedCount++
           if (isV3 && outcome === 'applied' && typeof envReplica === 'number' && typeof envSeq === 'number') {
             noteDurableEnv(envReplica, envSeq)
           }
@@ -1453,7 +1461,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     // in `send`, or a failed oplog write). Without this it would be replayed
     // into the doc on every load and never leave the machine.
     await reconcile()
-    noteLocalDoc(fromSnapshot || cachedCount > 0)
+    noteLocalDoc(fromSnapshot || appliedCount > 0)
     connect()
   }
 
