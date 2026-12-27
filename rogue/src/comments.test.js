@@ -232,3 +232,120 @@ describe('createComments', () => {
     expect(server.calls.filter((c) => c.method === 'GET')).toHaveLength(1)
   })
 })
+
+describe('remote comment_changed payloads', () => {
+  /** @param {Record<string, any>} [o] */
+  const thread = (o = {}) => ({
+    id: 'c1', author_id: 'ada', start_id: '1:1', end_id: '1:5', message: 'hi',
+    resolved: false, created_at: '2026-01-01T00:00:00Z', updated_at: '', replies: [], ...o,
+  })
+
+  it('applies a pushed thread without a REST refetch, and removes on delete', async () => {
+    const server = mockServer()
+    const { crdt, rope } = fakeSurface()
+    /** @type {any[]} */
+    let rendered = []
+    const api = createComments({
+      crdt, rope, baseUrl: BASE_URL, fetchFn: server.fetchFn,
+      rerender: (t) => { rendered = t },
+    })
+    await api.load()
+    expect(server.calls).toHaveLength(1)
+
+    // created, with its replies included in the payload
+    await api.handleRemoteChange({
+      comment_id: 'c1',
+      op: 'created',
+      thread: thread({ replies: [{ id: 'r1', author_id: 'ada', message: 'a reply', created_at: '' }] }),
+    })
+    expect(rendered).toHaveLength(1)
+    expect(rendered[0].message).toBe('hi')
+    expect(rendered[0].replies).toHaveLength(1)
+    expect(server.calls).toHaveLength(1)
+
+    // updated replaces the thread in place, no REST call
+    await api.handleRemoteChange({ comment_id: 'c1', op: 'resolved', thread: thread({ resolved: true }) })
+    expect(rendered).toHaveLength(1)
+    expect(rendered[0].resolved).toBe(true)
+    expect(server.calls).toHaveLength(1)
+
+    // a newer thread is appended, keeping created_at order
+    await api.handleRemoteChange({
+      comment_id: 'c2',
+      op: 'created',
+      thread: thread({ id: 'c2', created_at: '2026-01-02T00:00:00Z' }),
+    })
+    expect(rendered.map((t) => t.id)).toEqual(['c1', 'c2'])
+    expect(server.calls).toHaveLength(1)
+
+    // deleted removes it, still no REST call
+    await api.handleRemoteChange({ comment_id: 'c1', op: 'deleted' })
+    expect(rendered.map((t) => t.id)).toEqual(['c2'])
+    expect(server.calls).toHaveLength(1)
+  })
+
+  it('orders appended threads by parsed time, not string order (fractional seconds)', async () => {
+    const server = mockServer()
+    const { crdt, rope } = fakeSurface()
+    /** @type {any[]} */
+    let rendered = []
+    const api = createComments({
+      crdt, rope, baseUrl: BASE_URL, fetchFn: server.fetchFn,
+      rerender: (t) => { rendered = t },
+    })
+    await api.load()
+    // Go's RFC3339Nano trims trailing zeros: '.12Z' is 120 ms and '.123Z' is
+    // 123 ms, but as strings '.12Z' > '.123Z' (Z > 3).
+    await api.handleRemoteChange({ comment_id: 'c1', op: 'created', thread: thread({ id: 'c1', created_at: '2026-01-01T00:00:00.12Z' }) })
+    await api.handleRemoteChange({ comment_id: 'c2', op: 'created', thread: thread({ id: 'c2', created_at: '2026-01-01T00:00:00.123Z' }) })
+    expect(rendered.map((t) => t.id)).toEqual(['c1', 'c2'])
+
+    // '.1Z' (100 ms) fills in before both.
+    await api.handleRemoteChange({ comment_id: 'c0', op: 'created', thread: thread({ id: 'c0', created_at: '2026-01-01T00:00:00.1Z' }) })
+    expect(rendered.map((t) => t.id)).toEqual(['c0', 'c1', 'c2'])
+  })
+
+  it('a stale push neither drops newer replies nor reverts a newer resolve', async () => {
+    const server = mockServer()
+    const { crdt, rope } = fakeSurface()
+    /** @type {any[]} */
+    let rendered = []
+    const api = createComments({
+      crdt, rope, baseUrl: BASE_URL, fetchFn: server.fetchFn,
+      rerender: (t) => { rendered = t },
+    })
+    await api.load()
+    const reply = (/** @type {string} */ id, /** @type {string} */ created_at) => ({
+      id, author_id: 'ada', message: id, created_at,
+    })
+
+    // The current state: resolved, with reply r2.
+    await api.handleRemoteChange({
+      comment_id: 'c1',
+      op: 'resolved',
+      thread: thread({ resolved: true, updated_at: '2026-02-01T00:00:00.2Z', replies: [reply('r2', '2026-02-01T00:00:00.2Z')] }),
+    })
+    // A reply push read before the resolve overtakes it: older updated_at,
+    // unresolved, and it does not know about r2.
+    await api.handleRemoteChange({
+      comment_id: 'c1',
+      op: 'reply',
+      thread: thread({ resolved: false, updated_at: '2026-02-01T00:00:00.1Z', replies: [reply('r1', '2026-02-01T00:00:00.1Z')] }),
+    })
+
+    expect(rendered).toHaveLength(1)
+    expect(rendered[0].resolved).toBe(true)
+    expect(rendered[0].replies.map((/** @type {any} */ r) => r.id)).toEqual(['r1', 'r2'])
+  })
+
+  it('falls back to a REST refetch when a push carries no payload (older server)', async () => {
+    const server = mockServer()
+    const { crdt, rope } = fakeSurface()
+    const api = createComments({ crdt, rope, baseUrl: BASE_URL, fetchFn: server.fetchFn })
+    await api.load()
+    expect(server.calls).toHaveLength(1)
+
+    await api.handleRemoteChange({ comment_id: 'c1', op: 'created' })
+    expect(server.calls.filter((c) => c.method === 'GET')).toHaveLength(2)
+  })
+})

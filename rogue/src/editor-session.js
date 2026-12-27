@@ -418,7 +418,7 @@ export async function createEditorSession({
         onSyncStart?.(bytes)
       },
       onProgress,
-      onCommentChanged: () => comments?.handleRemoteChange(),
+      onCommentChanged: (info) => void comments?.handleRemoteChange(info),
       onSuggestionChanged: () => suggestions?.handleRemoteChange(),
       onPresence: (msg) => presence?.receive(msg),
       onDocDeleted,

@@ -37,6 +37,7 @@ export type SyncClientOptions = {
     onCommentChanged?: (info: {
         comment_id: string;
         op: string;
+        thread?: any;
     }) => void;
     onSuggestionChanged?: (info: {
         suggestion_id: string;

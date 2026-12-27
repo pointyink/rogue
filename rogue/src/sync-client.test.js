@@ -719,6 +719,24 @@ describe('createSyncClient checkpoint', () => {
     expect(onCommentChanged).toHaveBeenCalledWith({ comment_id: 'c1', op: 'created' })
   })
 
+  it('passes the pushed thread through on comment_changed', async () => {
+    const onCommentChanged = vi.fn()
+    createSyncClient({
+      wsUrl: 'wss://sync.example.com/ws/doc-1',
+      docId: 'doc-1',
+      mergeOp: () => {},
+      getToken: () => Promise.resolve('token-1'),
+      onCommentChanged,
+    })
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const ws = FakeWebSocket.instances[0]
+    const thread = { id: 'c1', message: 'hi', replies: [] }
+    ws.emitMessage(frame(DISC_JSON_ENVELOPE, new TextEncoder().encode(JSON.stringify({ type: 'comment_changed', comment_id: 'c1', op: 'created', thread }))))
+
+    expect(onCommentChanged).toHaveBeenCalledWith({ comment_id: 'c1', op: 'created', thread })
+  })
+
   it('fires onSuggestionChanged for a suggestion_changed envelope', async () => {
     const onSuggestionChanged = vi.fn()
     createSyncClient({

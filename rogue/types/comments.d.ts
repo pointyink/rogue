@@ -43,9 +43,16 @@
  *   update: (commentId: string, patch: { message?: string, resolved?: boolean }) => Promise<void>,
  *   remove: (commentId: string) => Promise<void>,
  *   handleDocumentChange: (range: { minIx: number, maxIx: number } | null) => void,
- *   handleRemoteChange: () => Promise<ResolvedThread[]>,
+ *   handleRemoteChange: (info?: CommentRemoteChange) => Promise<ResolvedThread[]>,
  *   destroy: () => void,
  * }} Comments
+ */
+/**
+ * A `comment_changed` WS push. The server sends the full thread (comment +
+ * replies) with `created`/`updated`/`resolved`/`reply`, so the client applies
+ * it without a REST round trip; `deleted` carries no thread. An older server
+ * sends neither, and the client falls back to refetching over REST.
+ * @typedef {{ comment_id?: string, op?: string, thread?: Comment | null }} CommentRemoteChange
  */
 /** The DOM position just past the last character of a non-empty doc.
  *  @param {RopeSurface} rope @param {number} visLen
@@ -152,6 +159,17 @@ export type Comments = {
         minIx: number;
         maxIx: number;
     } | null) => void;
-    handleRemoteChange: () => Promise<ResolvedThread[]>;
+    handleRemoteChange: (info?: CommentRemoteChange) => Promise<ResolvedThread[]>;
     destroy: () => void;
+};
+/**
+ * A `comment_changed` WS push. The server sends the full thread (comment +
+ * replies) with `created`/`updated`/`resolved`/`reply`, so the client applies
+ * it without a REST round trip; `deleted` carries no thread. An older server
+ * sends neither, and the client falls back to refetching over REST.
+ */
+export type CommentRemoteChange = {
+    comment_id?: string;
+    op?: string;
+    thread?: Comment | null;
 };

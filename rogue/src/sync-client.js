@@ -129,7 +129,7 @@ function frameVariable(disc, payload) {
  *   onLocalReady?: () => void,
  *   onSyncStart?: (bytes: number) => void,
  *   onProgress?: (progress: number) => void,
- *   onCommentChanged?: (info: { comment_id: string, op: string }) => void,
+ *   onCommentChanged?: (info: { comment_id: string, op: string, thread?: any }) => void,
  *   onSuggestionChanged?: (info: { suggestion_id: string, op: string }) => void,
  *   onPresence?: (msg: { user_id?: string, cursor?: { start_id: string, end_id: string }, pointer?: { x: number, y: number }, visible?: boolean }) => void,
  *   onDocDeleted?: (docId: string) => void,
@@ -1030,9 +1030,15 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
           }
         }
         if (msg?.type === 'comment_changed') {
-          // A comment/reply changed server-side (REST). The consumer refetches
-          // the thread list — the envelope only signals *that* something changed.
-          onCommentChanged?.({ comment_id: msg.comment_id, op: msg.op })
+          // A comment/reply changed server-side (REST). The server sends the
+          // resolved thread with the event so the consumer can apply it without
+          // a REST refetch; an older server sends only the id/op, and the
+          // consumer falls back to refetching.
+          onCommentChanged?.({
+            comment_id: msg.comment_id,
+            op: msg.op,
+            ...(msg.thread ? { thread: msg.thread } : {}),
+          })
         }
         if (msg?.type === 'presence') {
           // Ephemeral position for another member of the doc. Never stored, and
