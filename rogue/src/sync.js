@@ -2,7 +2,6 @@
 import { diff_match_patch } from "diff-match-patch";
 import DOMPurify from "dompurify";
 import { CrdtErrorKind } from "./crdt_error.js";
-import { createV2Engine } from "./v2/engine.js";
 import {
   buildRope,
   getOpenTag,
@@ -274,10 +273,15 @@ export async function createRogueNode({
   format = 'v2',
   createEngine,
 }) {
-  // The engine is injected: v2 by default, v3 behind the same surface once the
-  // ported fuzz and the e2e trio are green against it. One doc is one format.
+  // The engine is injected: v2 by default, v3 behind the same surface. One doc
+  // is one format. Both engines are imported lazily, so a bundler can split
+  // them into separate chunks and a page only downloads the WASM for the
+  // format its document actually uses.
   const engineFactory =
-    createEngine ?? (format === 'v3' ? (await import('./v3/engine.js')).createEngine : createV2Engine)
+    createEngine ??
+    (format === 'v3'
+      ? (await import('./v3/engine.js')).createEngine
+      : (await import('./v2/engine.js')).createV2Engine)
   const engine = await engineFactory({
     onError,
     replica: replicaId,

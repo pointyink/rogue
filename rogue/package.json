@@ -35,6 +35,10 @@
       "types": "./types/doc-bus.d.ts",
       "default": "./dist/doc-bus.js"
     },
+    "./editor-session": {
+      "types": "./types/editor-session.d.ts",
+      "default": "./dist/editor-session.js"
+    },
     "./text": {
       "types": "./types/rogue_text.d.ts",
       "default": "./dist/rogue_text.js"
