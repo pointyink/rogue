@@ -284,6 +284,27 @@ describe('remote comment_changed payloads', () => {
     expect(server.calls).toHaveLength(1)
   })
 
+  it('orders appended threads by parsed time, not string order (fractional seconds)', async () => {
+    const server = mockServer()
+    const { crdt, rope } = fakeSurface()
+    /** @type {any[]} */
+    let rendered = []
+    const api = createComments({
+      crdt, rope, baseUrl: BASE_URL, fetchFn: server.fetchFn,
+      rerender: (t) => { rendered = t },
+    })
+    await api.load()
+    // Go's RFC3339Nano trims trailing zeros: '.12Z' is 120 ms and '.123Z' is
+    // 123 ms, but as strings '.12Z' > '.123Z' (Z > 3).
+    await api.handleRemoteChange({ comment_id: 'c1', op: 'created', thread: thread({ id: 'c1', created_at: '2026-01-01T00:00:00.12Z' }) })
+    await api.handleRemoteChange({ comment_id: 'c2', op: 'created', thread: thread({ id: 'c2', created_at: '2026-01-01T00:00:00.123Z' }) })
+    expect(rendered.map((t) => t.id)).toEqual(['c1', 'c2'])
+
+    // '.1Z' (100 ms) fills in before both.
+    await api.handleRemoteChange({ comment_id: 'c0', op: 'created', thread: thread({ id: 'c0', created_at: '2026-01-01T00:00:00.1Z' }) })
+    expect(rendered.map((t) => t.id)).toEqual(['c0', 'c1', 'c2'])
+  })
+
   it('falls back to a REST refetch when a push carries no payload (older server)', async () => {
     const server = mockServer()
     const { crdt, rope } = fakeSurface()

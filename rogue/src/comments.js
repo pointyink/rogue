@@ -195,9 +195,15 @@ export function createComments({ crdt, rope, baseUrl, fetchFn, rerender, onError
       if (at >= 0) comments[at] = thread
       else {
         comments.push(thread)
-        // Keep the server's order (created_at ascending; RFC3339 sorts as a
-        // string) when a pushed comment fills in an earlier gap.
-        comments.sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0))
+        // Keep the server's order (created_at ascending) when a pushed comment
+        // fills in an earlier gap. Compare parsed times, not strings: Go's
+        // RFC3339Nano trims trailing zeros, so '.12Z' vs '.123Z' sorts the
+        // wrong way lexicographically (120 ms < 123 ms).
+        comments.sort((a, b) => {
+          const at = Date.parse(a.created_at)
+          const bt = Date.parse(b.created_at)
+          return (Number.isNaN(at) ? 0 : at) - (Number.isNaN(bt) ? 0 : bt)
+        })
       }
     }
     const out = resolved()
