@@ -70,6 +70,9 @@ function withTimeout(p, ms, fallback) {
  *   isNewDoc?: boolean,
  *   readOnly?: boolean,
  *   format?: 'v2' | 'v3',
+ *   localFirst?: boolean,
+ *   onLocalReady?: () => void,
+ *   snapshotBootstrap?: boolean,
  *   createEngine?: (options: { replica: number, capacity?: number, onError?: (err: { type: number, name: string }) => void }) => Promise<any> | any,
  *   onSyncState?: (state: any) => void,
  *   onStatus?: (status: import('./sync-client.js').SyncStatus) => void,
@@ -137,6 +140,9 @@ export async function createEditorSession({
   onLimit,
   onSyncState,
   format = 'v2',
+  localFirst = false,
+  onLocalReady,
+  snapshotBootstrap = true,
   createEngine,
   presence: presenceOpt,
   comments: commentsOpt,
@@ -386,6 +392,19 @@ export async function createEditorSession({
       replicaId,
       onSyncState,
       onStatus,
+      localFirst,
+      snapshotBootstrap,
+      // Local-first: the cache (or a restored snapshot) already held the doc,
+      // so unlock the editor now and let the socket catch up in the background.
+      // `onReady` below still fires when the initial sync completes.
+      onLocalReady: () => {
+        if (!loaded) {
+          node.endLoad()
+          loaded = true
+          updateMode()
+        }
+        onLocalReady?.()
+      },
       onReady: () => {
         node.endLoad()
         loaded = true

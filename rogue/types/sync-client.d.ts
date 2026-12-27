@@ -2,7 +2,7 @@
  * @param {SyncClientOptions} options
  * @returns {SyncClient}
  */
-export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format, replicaId, persist, snapshot, restoreSnapshot, skipOp }: SyncClientOptions): SyncClient;
+export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, onReady, localFirst, onLocalReady, snapshotBootstrap, onSyncStart, onProgress, onCommentChanged, onSuggestionChanged, onPresence, onDocDeleted, onRejections, onLimit, onSyncState, format, replicaId, persist, snapshot, restoreSnapshot, skipOp }: SyncClientOptions): SyncClient;
 export type ApplyOutcome = "applied" | "parked" | "rejected" | "deferred";
 /**
  * `persist` defaults to true: every merged op is appended to the IndexedDB doc
@@ -11,6 +11,19 @@ export type ApplyOutcome = "applied" | "parked" | "rejected" | "deferred";
  * cold-load time at scale, and the cache only grows for the process lifetime.
  */
 export type SyncStatus = "connecting" | "connected" | "disconnected";
+/**
+ * `localFirst` lets a host with a cached doc become usable without waiting for
+ * the server: after the local replay (doc cache or restored snapshot) the client
+ * calls `onLocalReady` (once per client) and then connects as usual. `onReady`
+ * still fires when the socket's initial sync completes; edits made in between
+ * go through the outbox and are replayed at `sync_done`, the same path as
+ * editing while disconnected.
+ *
+ * `snapshotBootstrap` (default true) gates the snapshot REST probe. Hosts that
+ * do not use snapshots (the app, while snapshots are dormant) pass false: it
+ * costs one round trip (and a token fetch) before the socket opens, on every
+ * load.
+ */
 export type SyncClientOptions = {
     wsUrl: string;
     docId: string;
@@ -18,6 +31,9 @@ export type SyncClientOptions = {
     getToken: () => Promise<string>;
     onStatus?: (status: SyncStatus) => void;
     onReady?: () => void;
+    localFirst?: boolean;
+    onLocalReady?: () => void;
+    snapshotBootstrap?: boolean;
     onSyncStart?: (bytes: number) => void;
     onProgress?: (progress: number) => void;
     onCommentChanged?: (info: {

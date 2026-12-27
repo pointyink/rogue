@@ -687,3 +687,114 @@ describe('v3 snapshot bootstrap', () => {
     expect(call?.[1]?.body).toEqual(snapBytes)
   })
 })
+
+describe('snapshotBootstrap option and local-first open (v3)', () => {
+  const baseOpts = {
+    wsUrl: 'wss://sync.example.com/ws/doc-v3',
+    docId: 'doc-v3',
+    getToken: () => Promise.resolve('tok'),
+    format: /** @type {'v3'} */ ('v3'),
+    replicaId: 4,
+    persist: true,
+  }
+
+  it('skips the snapshot REST probe when snapshotBootstrap is false', async () => {
+    const { calls } = stubSnapshotFetch({ list: [meta({ id: 's1' })], blobs: { s1: [1] } })
+    const restoreSnapshot = vi.fn(() => true)
+    const onLocalReady = vi.fn()
+    const onReady = vi.fn()
+
+    const client = createSyncClient({
+      ...baseOpts,
+      mergeOp: () => 'applied',
+      snapshot: () => new Uint8Array([1]),
+      restoreSnapshot,
+      snapshotBootstrap: false,
+      localFirst: true,
+      onLocalReady,
+      onReady,
+    })
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    expect(calls).toHaveLength(0)
+    expect(restoreSnapshot).not.toHaveBeenCalled()
+    expect(client.snapshotUsed()).toBeNull()
+    // No local doc (empty cache): localReady waits for sync.
+    expect(onLocalReady).not.toHaveBeenCalled()
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', epoch: 0, replicas: {} })))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await vi.waitFor(() => expect(onReady).toHaveBeenCalled())
+  })
+
+  it('fires localReady after a snapshot restore, before sync_done', async () => {
+    stubSnapshotFetch({ list: [meta({ id: 's2', floors: { '1': 5 } })], blobs: { s2: [1, 2, 3] } })
+    const events = /** @type {string[]} */ ([])
+    const restoreSnapshot = vi.fn(() => true)
+
+    createSyncClient({
+      ...baseOpts,
+      mergeOp: () => 'applied',
+      snapshot: () => new Uint8Array([1, 2, 3]),
+      restoreSnapshot,
+      localFirst: true,
+      onLocalReady: () => events.push('localReady'),
+      onReady: () => events.push('ready'),
+    })
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    expect(events).toEqual(['localReady'])
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', epoch: 0, replicas: {} })))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await vi.waitFor(() => expect(events).toEqual(['localReady', 'ready']))
+  })
+
+  it('fires localReady on a cached v3 doc and still connects with its envelope floors', async () => {
+    stubSnapshotFetch({ list: [] })
+    vi.mocked(cachedRows).mockResolvedValue([{ payload: new Uint8Array([9]), own: false, acked: true, format: 'v3', envReplica: 9, envSeq: 1 }])
+    vi.mocked(maxEnvSeqPerReplica).mockResolvedValue({ 9: 1 })
+    const events = /** @type {string[]} */ ([])
+
+    createSyncClient({
+      ...baseOpts,
+      mergeOp: () => 'applied',
+      localFirst: true,
+      onLocalReady: () => events.push('localReady'),
+      onReady: () => events.push('ready'),
+    })
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    expect(events).toEqual(['localReady'])
+    expect(FakeWebSocket.instances[0].url).toContain(`since=${encodeURIComponent('{"9":1}')}`)
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', epoch: 0, replicas: {} })))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await vi.waitFor(() => expect(events).toEqual(['localReady', 'ready']))
+  })
+
+  it('does not fire localReady without localFirst, even with a cached doc', async () => {
+    stubSnapshotFetch({ list: [] })
+    vi.mocked(cachedRows).mockResolvedValue([{ payload: new Uint8Array([9]), own: false, acked: true, format: 'v3', envReplica: 9, envSeq: 1 }])
+    vi.mocked(maxEnvSeqPerReplica).mockResolvedValue({ 9: 1 })
+    const events = /** @type {string[]} */ ([])
+
+    createSyncClient({
+      ...baseOpts,
+      mergeOp: () => 'applied',
+      onLocalReady: () => events.push('localReady'),
+      onReady: () => events.push('ready'),
+    })
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    expect(events).toEqual([])
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', epoch: 0, replicas: {} })))
+    ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
+    await vi.waitFor(() => expect(events).toEqual(['ready']))
+  })
+})
