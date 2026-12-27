@@ -232,3 +232,66 @@ describe('createComments', () => {
     expect(server.calls.filter((c) => c.method === 'GET')).toHaveLength(1)
   })
 })
+
+describe('remote comment_changed payloads', () => {
+  /** @param {Record<string, any>} [o] */
+  const thread = (o = {}) => ({
+    id: 'c1', author_id: 'ada', start_id: '1:1', end_id: '1:5', message: 'hi',
+    resolved: false, created_at: '2026-01-01T00:00:00Z', updated_at: '', replies: [], ...o,
+  })
+
+  it('applies a pushed thread without a REST refetch, and removes on delete', async () => {
+    const server = mockServer()
+    const { crdt, rope } = fakeSurface()
+    /** @type {any[]} */
+    let rendered = []
+    const api = createComments({
+      crdt, rope, baseUrl: BASE_URL, fetchFn: server.fetchFn,
+      rerender: (t) => { rendered = t },
+    })
+    await api.load()
+    expect(server.calls).toHaveLength(1)
+
+    // created, with its replies included in the payload
+    await api.handleRemoteChange({
+      comment_id: 'c1',
+      op: 'created',
+      thread: thread({ replies: [{ id: 'r1', author_id: 'ada', message: 'a reply', created_at: '' }] }),
+    })
+    expect(rendered).toHaveLength(1)
+    expect(rendered[0].message).toBe('hi')
+    expect(rendered[0].replies).toHaveLength(1)
+    expect(server.calls).toHaveLength(1)
+
+    // updated replaces the thread in place, no REST call
+    await api.handleRemoteChange({ comment_id: 'c1', op: 'resolved', thread: thread({ resolved: true }) })
+    expect(rendered).toHaveLength(1)
+    expect(rendered[0].resolved).toBe(true)
+    expect(server.calls).toHaveLength(1)
+
+    // a newer thread is appended, keeping created_at order
+    await api.handleRemoteChange({
+      comment_id: 'c2',
+      op: 'created',
+      thread: thread({ id: 'c2', created_at: '2026-01-02T00:00:00Z' }),
+    })
+    expect(rendered.map((t) => t.id)).toEqual(['c1', 'c2'])
+    expect(server.calls).toHaveLength(1)
+
+    // deleted removes it, still no REST call
+    await api.handleRemoteChange({ comment_id: 'c1', op: 'deleted' })
+    expect(rendered.map((t) => t.id)).toEqual(['c2'])
+    expect(server.calls).toHaveLength(1)
+  })
+
+  it('falls back to a REST refetch when a push carries no payload (older server)', async () => {
+    const server = mockServer()
+    const { crdt, rope } = fakeSurface()
+    const api = createComments({ crdt, rope, baseUrl: BASE_URL, fetchFn: server.fetchFn })
+    await api.load()
+    expect(server.calls).toHaveLength(1)
+
+    await api.handleRemoteChange({ comment_id: 'c1', op: 'created' })
+    expect(server.calls.filter((c) => c.method === 'GET')).toHaveLength(2)
+  })
+})

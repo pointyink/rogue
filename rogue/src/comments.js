@@ -60,9 +60,17 @@
  *   update: (commentId: string, patch: { message?: string, resolved?: boolean }) => Promise<void>,
  *   remove: (commentId: string) => Promise<void>,
  *   handleDocumentChange: (range: { minIx: number, maxIx: number } | null) => void,
- *   handleRemoteChange: () => Promise<ResolvedThread[]>,
+ *   handleRemoteChange: (info?: CommentRemoteChange) => Promise<ResolvedThread[]>,
  *   destroy: () => void,
  * }} Comments
+ */
+
+/**
+ * A `comment_changed` WS push. The server sends the full thread (comment +
+ * replies) with `created`/`updated`/`resolved`/`reply`, so the client applies
+ * it without a REST round trip; `deleted` carries no thread. An older server
+ * sends neither, and the client falls back to refetching over REST.
+ * @typedef {{ comment_id?: string, op?: string, thread?: Comment | null }} CommentRemoteChange
  */
 
 /** The DOM position just past the last character of a non-empty doc.
@@ -171,6 +179,32 @@ export function createComments({ crdt, rope, baseUrl, fetchFn, rerender, onError
     return out
   }
 
+  /**
+   * Apply a pushed thread locally: replace (or append) the comment, or drop it
+   * on a delete. No REST round trip — the payload is the server's resolved
+   * thread, the same shape `load()` parses.
+   * @param {CommentRemoteChange} info
+   */
+  function applyRemote(info) {
+    const id = info.thread?.id ?? info.comment_id ?? ''
+    if (!info.thread || info.op === 'deleted') {
+      comments = comments.filter((c) => c.id !== id)
+    } else {
+      const thread = info.thread
+      const at = comments.findIndex((c) => c.id === thread.id)
+      if (at >= 0) comments[at] = thread
+      else {
+        comments.push(thread)
+        // Keep the server's order (created_at ascending; RFC3339 sorts as a
+        // string) when a pushed comment fills in an earlier gap.
+        comments.sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0))
+      }
+    }
+    const out = resolved()
+    emit()
+    return out
+  }
+
   /** @param {() => Promise<any>} fn */
   async function mutate(fn) {
     try {
@@ -228,8 +262,17 @@ export function createComments({ crdt, rope, baseUrl, fetchFn, rerender, onError
       emit()
     },
 
-    /** Refetch the thread list (called from the `comment_changed` WS ping). */
-    handleRemoteChange: () => load(),
+    /**
+     * React to a `comment_changed` WS push: apply the thread payload locally
+     * when the server sent one (or a delete), otherwise refetch the list.
+     * @param {CommentRemoteChange} [info]
+     */
+    handleRemoteChange: (info) => {
+      if (info && typeof info === 'object' && (info.thread || info.op === 'deleted')) {
+        return Promise.resolve(applyRemote(info))
+      }
+      return load()
+    },
 
     destroy: () => {
       destroyed = true
