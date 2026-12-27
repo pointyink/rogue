@@ -305,6 +305,39 @@ describe('remote comment_changed payloads', () => {
     expect(rendered.map((t) => t.id)).toEqual(['c0', 'c1', 'c2'])
   })
 
+  it('a stale push neither drops newer replies nor reverts a newer resolve', async () => {
+    const server = mockServer()
+    const { crdt, rope } = fakeSurface()
+    /** @type {any[]} */
+    let rendered = []
+    const api = createComments({
+      crdt, rope, baseUrl: BASE_URL, fetchFn: server.fetchFn,
+      rerender: (t) => { rendered = t },
+    })
+    await api.load()
+    const reply = (/** @type {string} */ id, /** @type {string} */ created_at) => ({
+      id, author_id: 'ada', message: id, created_at,
+    })
+
+    // The current state: resolved, with reply r2.
+    await api.handleRemoteChange({
+      comment_id: 'c1',
+      op: 'resolved',
+      thread: thread({ resolved: true, updated_at: '2026-02-01T00:00:00.2Z', replies: [reply('r2', '2026-02-01T00:00:00.2Z')] }),
+    })
+    // A reply push read before the resolve overtakes it: older updated_at,
+    // unresolved, and it does not know about r2.
+    await api.handleRemoteChange({
+      comment_id: 'c1',
+      op: 'reply',
+      thread: thread({ resolved: false, updated_at: '2026-02-01T00:00:00.1Z', replies: [reply('r1', '2026-02-01T00:00:00.1Z')] }),
+    })
+
+    expect(rendered).toHaveLength(1)
+    expect(rendered[0].resolved).toBe(true)
+    expect(rendered[0].replies.map((/** @type {any} */ r) => r.id)).toEqual(['r1', 'r2'])
+  })
+
   it('falls back to a REST refetch when a push carries no payload (older server)', async () => {
     const server = mockServer()
     const { crdt, rope } = fakeSurface()

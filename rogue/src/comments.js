@@ -180,8 +180,42 @@ export function createComments({ crdt, rope, baseUrl, fetchFn, rerender, onError
   }
 
   /**
-   * Apply a pushed thread locally: replace (or append) the comment, or drop it
-   * on a delete. No REST round trip — the payload is the server's resolved
+   * Order by parsed time, not strings: Go's RFC3339Nano trims trailing zeros,
+   * so '.12Z' (120 ms) vs '.123Z' (123 ms) sorts the wrong way lexicographically.
+   * @param {{ created_at?: string }} a @param {{ created_at?: string }} b
+   */
+  function byCreatedAt(a, b) {
+    const at = Date.parse(a.created_at ?? '')
+    const bt = Date.parse(b.created_at ?? '')
+    return (Number.isNaN(at) ? 0 : at) - (Number.isNaN(bt) ? 0 : bt)
+  }
+
+  /**
+   * Merge an incoming thread over the one we hold. Two pushes can overtake each
+   * other (a reply read before a resolve, broadcast after it), so: replies are
+   * append-only -> union them by id; the thread's scalar fields only advance
+   * when the incoming payload is at least as new (`updated_at`).
+   * @param {Comment} current @param {Comment} incoming @returns {Comment}
+   */
+  function mergeThread(current, incoming) {
+    const replies = [...(current.replies || [])]
+    const seen = new Set(replies.map((r) => r.id))
+    for (const r of incoming.replies || []) {
+      if (!seen.has(r.id)) {
+        seen.add(r.id)
+        replies.push(r)
+      }
+    }
+    replies.sort(byCreatedAt)
+    const curT = Date.parse(current.updated_at ?? '')
+    const inT = Date.parse(incoming.updated_at ?? '')
+    const newer = Number.isNaN(curT) || Number.isNaN(inT) || inT >= curT
+    return { ...current, ...(newer ? incoming : {}), replies }
+  }
+
+  /**
+   * Apply a pushed thread locally: merge/replace or append the comment, or drop
+   * it on a delete. No REST round trip — the payload is the server's resolved
    * thread, the same shape `load()` parses.
    * @param {CommentRemoteChange} info
    */
@@ -192,18 +226,11 @@ export function createComments({ crdt, rope, baseUrl, fetchFn, rerender, onError
     } else {
       const thread = info.thread
       const at = comments.findIndex((c) => c.id === thread.id)
-      if (at >= 0) comments[at] = thread
+      if (at >= 0) comments[at] = mergeThread(comments[at], thread)
       else {
         comments.push(thread)
-        // Keep the server's order (created_at ascending) when a pushed comment
-        // fills in an earlier gap. Compare parsed times, not strings: Go's
-        // RFC3339Nano trims trailing zeros, so '.12Z' vs '.123Z' sorts the
-        // wrong way lexicographically (120 ms < 123 ms).
-        comments.sort((a, b) => {
-          const at = Date.parse(a.created_at)
-          const bt = Date.parse(b.created_at)
-          return (Number.isNaN(at) ? 0 : at) - (Number.isNaN(bt) ? 0 : bt)
-        })
+        // Keep the server's order when a pushed comment fills in an earlier gap.
+        comments.sort(byCreatedAt)
       }
     }
     const out = resolved()
