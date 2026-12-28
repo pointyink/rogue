@@ -180,6 +180,43 @@ describe('own-op journal (pagehide flush)', () => {
     client.destroy()
   })
 
+  it('visibilitychange(hidden) flushes the journal too', async () => {
+    const payload = op(1, 1, { dependsOn: null })
+    const client = createSyncClient({
+      wsUrl: `wss://fake/ws/${docId}`,
+      docId,
+      mergeOp: () => 'applied',
+      getToken: () => Promise.resolve('t'),
+    })
+    const key = `rogue.wal.${docId}.1:1`
+    client.send(payload)
+    // jsdom's visibilityState is a prototype getter; shadow it for the test.
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' })
+    try {
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(localStorage.getItem(key)).toBeTruthy()
+    } finally {
+      delete (/** @type {any} */ (document)).visibilityState
+    }
+    await vi.waitFor(() => expect(localStorage.getItem(key)).toBeNull())
+    client.destroy()
+  })
+
+  it('persist:false neither journals nor attaches listeners', async () => {
+    const client = createSyncClient({
+      wsUrl: `wss://fake/ws/${docId}`,
+      docId,
+      persist: false,
+      mergeOp: () => 'applied',
+      getToken: () => Promise.resolve('t'),
+    })
+    client.send(op(1, 1, { dependsOn: null }))
+    window.dispatchEvent(new Event('pagehide'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(localStorage.getItem(`rogue.wal.${docId}.1:1`)).toBeNull()
+    client.destroy()
+  })
+
   it('a doc deleted server-side drops its journal', async () => {
     const client = createSyncClient({
       wsUrl: `wss://fake/ws/${docId}`,

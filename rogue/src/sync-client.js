@@ -244,8 +244,11 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     try {
       globalThis.localStorage?.setItem(walPrefix + id, bytesToBase64(payload))
       return true
-    } catch {
-      /* quota or storage disabled: the async write remains the primary path */
+    } catch (err) {
+      // Quota or storage disabled: the async write remains the primary path,
+      // and the same-turn window stays open for this op. Surface it so the
+      // fallback is observable instead of a silent loss.
+      console.warn('[sync-client] own-op journal flush failed:', err)
       return false
     }
   }
@@ -301,6 +304,13 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    * Drain the synchronous journal into the durable stores before bootstrap
    * reads them: the page unloaded with these ops in flight, so the journal is
    * their only copy. Idempotent with whatever async writes did land.
+   *
+   * Note: two tabs on one doc share `rogue.replicaId.<docId>` (see
+   * plan-replica-ids), so a sibling tab's in-flight entry may be picked up and
+   * enqueued by whoever loads first. That is deliberately not filtered: the
+   * inner op is idempotent and recovering stranded content beats waiting; a
+   * duplicate send is absorbed by the server's per-op idempotency, and the
+   * shared-replica cross-tab hazard predates this journal.
    */
   async function recoverPendingOwn() {
     if (!persist) return
@@ -328,6 +338,9 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
       const payload = base64ToBytes(raw)
       const parts = payload ? groupPartsOf(payload) : null
       const id = key.slice(walPrefix.length)
+      // Accept a matching id from any replica: a stale entry (cache cleared,
+      // replica reallocated) is still the author's content and recovers as an
+      // own op; the server validates and dedupes by the inner event id.
       if (!payload || !parts || `${parts.replica}:${parts.seq}` !== id) {
         // Unreadable or foreign entry: drop it so it cannot wedge every load.
         try {
@@ -1468,6 +1481,9 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   }
 
   function destroy() {
+    // A host tearing the session down and then unloading in the same turn still
+    // gets the ops journaled (the send chain drops the entry if the writes land).
+    flushPending()
     destroyed = true
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
