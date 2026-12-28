@@ -122,6 +122,23 @@ export function addRejectedGid(docId: string, gid: string, at?: {
     version?: string;
 }): Promise<void>;
 /**
+ * Remember that a completed sync left this doc empty on the client: the cache
+ * holds no ops and none arrived during the sync. The next local-first open is
+ * then an *empty synced doc*, not a cold cache, and can unlock an empty editor
+ * with no network. Idempotent.
+ * @param {string} docId
+ * @returns {Promise<void>}
+ */
+export function markSyncedEmpty(docId: string): Promise<void>;
+/**
+ * Whether a completed sync left `docId` empty on this client. A doc that has
+ * cached rows never needs the marker (its rows are the local copy, and rows
+ * win over it); `clearDoc` drops the marker with the history.
+ * @param {string} docId
+ * @returns {Promise<boolean>}
+ */
+export function isSyncedEmpty(docId: string): Promise<boolean>;
+/**
  * Drop a doc's cached history, its confirmed floor and its rejected set (e.g. on
  * doc delete).
  * They go together: a floor without the history would skip ops on the next

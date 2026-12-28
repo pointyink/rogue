@@ -29,6 +29,8 @@ import {
   rejectedGids,
   REJECT_VERSION,
   clearDoc as clearCacheDoc,
+  markSyncedEmpty,
+  isSyncedEmpty,
 } from './doc-cache.js'
 import { appendSince } from './checkpoint.js'
 import { encodeEnvelope, decodeEnvelope, parseAddress } from './v3/envelope.js'
@@ -452,6 +454,10 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   // still in flight would look like a missing op and cost a full replay.
   /** @type {Promise<void>} */
   let cacheTail = Promise.resolve()
+  // Whether any op was seen at all this session (cached rows, streamed or our
+  // own). An empty doc at sync_done is only "synced while empty" when none was:
+  // a failed cache write must not turn a real doc into a known-empty one.
+  let sawOp = false
 
   // What the server says it holds, per replica, from this connection's
   // `sync_counts`. Compared with the cache at `sync_done`.
@@ -604,6 +610,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    *  @param {boolean} cache
    *  @param {{ envReplica?: number, envSeq?: number, wireBytes?: number }} [env] */
   function mergeAndAccount(payload, cache, env, useSkip = false) {
+    sawOp = true
     // Merge first. A *parked* op (dependency missing) is not applied — and the
     // engine parks rather than throwing, so the outcome, not just an exception,
     // decides whether we may claim it. Either way the replica is recorded: a
@@ -1026,6 +1033,9 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
               // After ready: a mismatch only affects the *next* connect, so the
               // check must not delay the first render.
               void verifyCounts()
+              // A synced-empty doc unlocks offline next time (bootstrap reads
+              // the marker); it has no rows, so nothing else records it.
+              void noteSyncedState()
             })
           }
         }
@@ -1404,12 +1414,28 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
       // snapshot probe and the socket, which can still rebuild the doc.
       console.error('[sync-client] cache load failed:', err)
     }
-    let fromSnapshot = false
+    if (rows.length > 0) sawOp = true
+    // An empty doc this client already synced (e.g. a fresh doc) has no rows to
+    // replay but is not a cold cache: skip the snapshot probe and let
+    // local-first unlock an empty editor with no network.
+    let syncedEmpty = false
     if (rows.length === 0) {
+      try {
+        syncedEmpty = await isSyncedEmpty(docId)
+      } catch (err) {
+        console.error('[sync-client] synced-empty read failed:', err)
+      }
+    }
+    let fromSnapshot = false
+    if (rows.length === 0 && !syncedEmpty) {
       // Snapshot bootstrap: a v3 client with a restore callback tries the
       // newest compatible snapshot, then connects with `since` = its floors so
       // only the tail streams. A failure falls back to the normal load.
       fromSnapshot = await restoreFromSnapshot()
+      // A restored snapshot is content the op log does not hold: this doc must
+      // never be recorded as synced-empty (the next cold open would then skip
+      // the snapshot and unlock an empty editor).
+      if (fromSnapshot) sawOp = true
     }
     if (!fromSnapshot) {
       // What we already have, per replica, before `connect` asks for the rest.
@@ -1482,8 +1508,26 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     // in `send`, or a failed oplog write). Without this it would be replayed
     // into the doc on every load and never leave the machine.
     await reconcile()
-    noteLocalDoc(fromSnapshot || appliedCount > 0)
+    noteLocalDoc(fromSnapshot || appliedCount > 0 || syncedEmpty)
     connect()
+  }
+
+  /**
+   * After a completed sync, remember a doc that is empty on both sides: there
+   * are no rows to replay, so only the marker lets the next local-first open
+   * unlock an empty editor offline. Skipped whenever any op was seen this
+   * session (a failed cache write must not be mistaken for an empty doc).
+   */
+  async function noteSyncedState() {
+    if (!persist || sawOp) return
+    try {
+      // Let any cache writes from the replay land before reading the rows.
+      await cacheTail
+      if ((await cachedRows(docId)).length > 0) return
+      await markSyncedEmpty(docId)
+    } catch (err) {
+      console.error('[sync-client] synced-empty marker failed:', err)
+    }
   }
 
   /**

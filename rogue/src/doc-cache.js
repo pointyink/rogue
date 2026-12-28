@@ -41,6 +41,15 @@ const CONFIRMED = 'confirmed'
 const REJECTED_DB = 'rogue-doc-rejected'
 const REJECTED = 'rejected'
 
+// A completed sync of an *empty* document leaves no rows to replay, so "this
+// cache has been synced" cannot be read from the op log. This small database
+// records that a doc was synced while empty, which lets local-first open an
+// empty editor offline instead of waiting for a socket that is not there. Same
+// isolation rule as the rejection verdicts: a separate database, never an
+// upgrade of the cache database.
+const SYNCED_DB = 'rogue-doc-synced'
+const SYNCED = 'synced'
+
 // Bump when the HTML validator or the recovery policy changes. A rejected op is
 // a claim about *this* engine ("I cannot render it"), not about the document, so
 // a new engine must be allowed to look again — a stricter-then-fixed validator
@@ -52,6 +61,8 @@ export const REJECT_VERSION = '0.8.8'
 let dbPromise = null
 /** @type {Promise<IDBDatabase> | null} */
 let rejectedDbPromise = null
+/** @type {Promise<IDBDatabase> | null} */
+let syncedDbPromise = null
 
 /** @param {IDBDatabase} db */
 function closeOnVersionChange(db) {
@@ -138,6 +149,20 @@ function openRejectedDB() {
   rejectedDbPromise = p
   p.catch(() => {
     if (rejectedDbPromise === p) rejectedDbPromise = null
+  })
+  return p
+}
+
+function openSyncedDB() {
+  if (syncedDbPromise) return syncedDbPromise
+  const p = openExisting(SYNCED_DB, SYNCED, 1, (db) => {
+    if (!db.objectStoreNames.contains(SYNCED)) {
+      db.createObjectStore(SYNCED, { keyPath: 'docId' })
+    }
+  })
+  syncedDbPromise = p
+  p.catch(() => {
+    if (syncedDbPromise === p) syncedDbPromise = null
   })
   return p
 }
@@ -469,6 +494,41 @@ export async function addRejectedGid(docId, gid, at = {}) {
 }
 
 /**
+ * Remember that a completed sync left this doc empty on the client: the cache
+ * holds no ops and none arrived during the sync. The next local-first open is
+ * then an *empty synced doc*, not a cold cache, and can unlock an empty editor
+ * with no network. Idempotent.
+ * @param {string} docId
+ * @returns {Promise<void>}
+ */
+export async function markSyncedEmpty(docId) {
+  const db = await openSyncedDB()
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(SYNCED, 'readwrite')
+    tx.objectStore(SYNCED).put({ docId, at: Date.now() })
+    tx.oncomplete = () => resolve(undefined)
+    tx.onerror = () => reject(tx.error)
+  })
+}
+
+/**
+ * Whether a completed sync left `docId` empty on this client. A doc that has
+ * cached rows never needs the marker (its rows are the local copy, and rows
+ * win over it); `clearDoc` drops the marker with the history.
+ * @param {string} docId
+ * @returns {Promise<boolean>}
+ */
+export async function isSyncedEmpty(docId) {
+  const db = await openSyncedDB()
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SYNCED, 'readonly')
+    const req = tx.objectStore(SYNCED).get(docId)
+    req.onsuccess = () => resolve(Boolean(req.result))
+    req.onerror = () => reject(req.error)
+  })
+}
+
+/**
  * Drop a doc's cached history, its confirmed floor and its rejected set (e.g. on
  * doc delete).
  * They go together: a floor without the history would skip ops on the next
@@ -498,5 +558,19 @@ export async function clearDoc(docId) {
     })
   } catch {
     /* the verdict store is optional: nothing to clear if it can't be opened */
+  }
+
+  // ...and so does the "synced while empty" marker: a recreated doc with the
+  // same id must not inherit it.
+  try {
+    const sdb = await openSyncedDB()
+    await new Promise((resolve, reject) => {
+      const tx = sdb.transaction(SYNCED, 'readwrite')
+      tx.objectStore(SYNCED).delete(docId)
+      tx.oncomplete = () => resolve(undefined)
+      tx.onerror = () => reject(tx.error)
+    })
+  } catch {
+    /* likewise optional */
   }
 }

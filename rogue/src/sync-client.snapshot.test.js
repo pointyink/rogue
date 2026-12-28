@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createSyncClient } from './sync-client.js'
 import { encodeEnvelope } from './v3/envelope.js'
 import * as ackV0 from '@pointyink/serde/ack_v0'
-import { cachedRows, maxEnvSeqPerReplica, addRejectedGid, rejectedGids, REJECT_VERSION } from './doc-cache.js'
+import { cachedRows, maxEnvSeqPerReplica, addRejectedGid, rejectedGids, REJECT_VERSION, markSyncedEmpty } from './doc-cache.js'
 import { enqueue, pendingFor } from './oplog.js'
 
 // In-memory outbox standing in for the IndexedDB oplog, so the tests can see
@@ -57,6 +57,8 @@ vi.mock('./doc-cache.js', () => ({
   rejectedGids: vi.fn(() => Promise.resolve([])),
   REJECT_VERSION: '0.4.3',
   clearDoc: vi.fn(() => Promise.resolve()),
+  markSyncedEmpty: vi.fn(() => Promise.resolve()),
+  isSyncedEmpty: vi.fn(() => Promise.resolve(false)),
 }))
 
 class FakeWebSocket {
@@ -189,6 +191,11 @@ describe('v3 snapshot bootstrap', () => {
     ws.emit(frame(DISC_JSON, json({ type: 'sync_state', format: 'v3', addressing: 'batch', epoch: 0, replicas: {} })))
     ws.emit(frame(DISC_JSON, json({ type: 'sync_done' })))
     await vi.waitFor(() => expect(onReady).toHaveBeenCalled())
+    // A snapshot-restored doc has content but no cached rows: it must never be
+    // recorded as synced-empty, or the next cold open would skip the snapshot
+    // and unlock an empty editor.
+    await new Promise((r) => setTimeout(r, 20))
+    expect(vi.mocked(markSyncedEmpty)).not.toHaveBeenCalled()
   })
 
   it('falls back to a cold load when the snapshot fetch fails (empty cache)', async () => {
