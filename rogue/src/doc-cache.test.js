@@ -10,6 +10,8 @@ import {
   countPerReplica,
   rejectedGids,
   addRejectedGid,
+  markSyncedEmpty,
+  isSyncedEmpty,
   clearDoc,
 } from './doc-cache.js'
 import * as nodeIdV0 from '@pointyink/serde/node_id_v0'
@@ -45,6 +47,16 @@ describe('doc-cache', () => {
       { replica_id: 2, sequence: 5 },
       { replica_id: 1, sequence: 10 },
     ])
+  })
+
+  it('records a doc that synced while empty and drops the marker with the history', async () => {
+    const doc = 'doc-synced-empty'
+    expect(await isSyncedEmpty(doc)).toBe(false)
+    await markSyncedEmpty(doc)
+    expect(await isSyncedEmpty(doc)).toBe(true)
+    expect(await isSyncedEmpty('doc-synced-other')).toBe(false)
+    await clearDoc(doc)
+    expect(await isSyncedEmpty(doc)).toBe(false)
   })
 
   it('dedupes re-cached ops (same replica+seq)', async () => {

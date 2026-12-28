@@ -12,7 +12,7 @@
 import 'fake-indexeddb/auto'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createSyncClient } from './sync-client.js'
-import { clearDoc as clearCache, cacheOp } from './doc-cache.js'
+import { clearDoc as clearCache, cacheOp, isSyncedEmpty } from './doc-cache.js'
 import { clearDoc as clearOplog, pendingFor } from './oplog.js'
 import { FakeHub, FakeSocket, installWebSocket, makeModel, op, settle } from './sync.faults.harness.js'
 
@@ -246,5 +246,66 @@ describe('local-first open', () => {
     await settle(1300)
     expect(FakeSocket.instances.length).toBeGreaterThan(1)
     expect(events.filter((e) => e === 'localReady')).toHaveLength(1)
+  })
+
+  it('unlocks an empty doc this client synced before, and queues offline edits', async () => {
+    // First session: sync a genuinely empty doc to completion → marker.
+    const first = startClient({ localFirst: true })
+    await settle(80)
+    expect(first.events).toEqual(['ready'])
+    await vi.waitFor(async () => {
+      expect(await isSyncedEmpty(docId)).toBe(true)
+    })
+
+    // Second session offline (manual socket, not opened): no rows, no socket,
+    // but this is a known-empty local doc — local-first unlocks the editor.
+    const prevWS = globalThis.WebSocket
+    // @ts-ignore — the manual socket stands in for the browser's WebSocket
+    globalThis.WebSocket = ManualSocket
+    try {
+      const events = /** @type {string[]} */ ([])
+      const model = makeModel()
+      const client = createSyncClient({
+        wsUrl: `wss://fake/ws/${docId}`,
+        docId,
+        mergeOp: (p) => model.merge(/** @type {Uint8Array} */ (p)),
+        getToken: () => Promise.resolve('t'),
+        localFirst: true,
+        onLocalReady: () => events.push('localReady'),
+        onReady: () => events.push('ready'),
+      })
+      await vi.waitFor(() => expect(events).toContain('localReady'))
+      expect(events).toEqual(['localReady'])
+
+      // Typing before the socket opens queues in the outbox like any offline edit.
+      const typed = op(1, 1, { dependsOn: null })
+      client.send(typed)
+      await settle(40)
+      expect((await pendingFor(docId)).map((p) => p.id)).toContain('1:1')
+
+      // The socket comes up and sync finishes: ready fires as usual.
+      const ws = ManualSocket.instances[ManualSocket.instances.length - 1]
+      ws.open()
+      const json = new TextEncoder().encode(JSON.stringify({ type: 'sync_done' }))
+      const syncDone = new Uint8Array(6 + json.length)
+      const dv = new DataView(syncDone.buffer)
+      dv.setUint16(0, 5, true)
+      dv.setUint32(2, json.length, true)
+      syncDone.set(json, 6)
+      ws.emitMessage(syncDone.buffer)
+      await settle(120)
+      expect(events).toEqual(['localReady', 'ready'])
+    } finally {
+      globalThis.WebSocket = prevWS
+    }
+  })
+
+  it('does not mark a doc with ops as synced-empty', async () => {
+    hub.doc(docId).set('1:1', op(1, 1))
+    const events = /** @type {string[]} */ ([])
+    startClient({ events })
+    await settle(120)
+    expect(events).toEqual(['ready'])
+    expect(await isSyncedEmpty(docId)).toBe(false)
   })
 })

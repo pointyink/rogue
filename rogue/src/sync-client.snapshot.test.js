@@ -57,6 +57,8 @@ vi.mock('./doc-cache.js', () => ({
   rejectedGids: vi.fn(() => Promise.resolve([])),
   REJECT_VERSION: '0.4.3',
   clearDoc: vi.fn(() => Promise.resolve()),
+  markSyncedEmpty: vi.fn(() => Promise.resolve()),
+  isSyncedEmpty: vi.fn(() => Promise.resolve(false)),
 }))
 
 class FakeWebSocket {

@@ -34,6 +34,8 @@ vi.mock('./doc-cache.js', () => ({
   REJECT_VERSION: '0.4.3',
   countPerReplica: vi.fn(() => Promise.resolve({})),
   clearDoc: vi.fn(() => Promise.resolve()),
+  markSyncedEmpty: vi.fn(() => Promise.resolve()),
+  isSyncedEmpty: vi.fn(() => Promise.resolve(false)),
 }))
 
 /** Minimal fake WebSocket that records the dial URL and lets tests dispatch events. */
