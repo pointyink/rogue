@@ -87,6 +87,7 @@ export type SyncClient = {
     }) => void;
     sendDelete: () => void;
     destroy: () => void;
+    flushPending: () => void;
     isReady: () => boolean;
     pendingCount: () => Promise<number>;
     saveSnapshot: () => Promise<import("./v3/snapshots.js").SnapshotMeta | null>;

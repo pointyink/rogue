@@ -94,6 +94,47 @@ function withFormatParam(url, format) {
   return `${url}${url.includes('?') ? '&' : '?'}format=v3`
 }
 
+// ── own-op journal (synchronous, localStorage) ──────────────────────────────
+//
+// `send()` runs synchronously from the engine's commit callback, but its
+// IndexedDB writes (doc cache + outbox) are asynchronous. An edit committed in
+// the same event-loop turn as a reload or a closed tab therefore reaches
+// neither store — and the server never hears about it either, because the send
+// waits on those writes. A pagehide / visibilitychange(hidden) flush takes the
+// ops whose durable writes are still in flight and stashes them in
+// localStorage, which is synchronous and so survives the unload; the next load
+// drains the journal back into the cache + outbox before reading either. Only
+// the handful of ops in flight at unload are stashed, so the journal stays
+// small; a payload over the storage quota (or storage disabled) falls back to
+// the async write alone.
+
+/** @param {string} docId @returns {string} */
+function walKeyPrefix(docId) {
+  return `rogue.wal.${docId}.`
+}
+
+/** @param {Uint8Array} bytes @returns {string} */
+function bytesToBase64(bytes) {
+  let bin = ''
+  const CHUNK = 0x8000
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode.apply(null, /** @type {any} */ (bytes.subarray(i, i + CHUNK)))
+  }
+  return btoa(bin)
+}
+
+/** @param {string} b64 @returns {Uint8Array | null} */
+function base64ToBytes(b64) {
+  try {
+    const bin = atob(b64)
+    const out = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+    return out
+  } catch {
+    return null
+  }
+}
+
 /**
  * Wrap a typed payload in the wire frame (disc + len + payload) and return
  * one Uint8Array suitable for WebSocket.send.
@@ -163,6 +204,7 @@ function frameVariable(disc, payload) {
  *   sendPresence: (payload: { cursor?: { start_id: string, end_id: string }, pointer?: { x: number, y: number }, visible?: boolean }) => void,
  *   sendDelete: () => void,
  *   destroy: () => void,
+ *   flushPending: () => void,
  *   isReady: () => boolean,
  *   pendingCount: () => Promise<number>,
  *   saveSnapshot: () => Promise<import('./v3/snapshots.js').SnapshotMeta | null>,
@@ -189,6 +231,130 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
   }
   /** @param {Uint8Array} payload @returns {{ replica: number, seq: number } | null} */
   const groupPartsOf = (payload) => (isV3 ? groupPartsV3(payload) : groupParts(payload))
+
+  // Own ops whose durable writes (doc cache and outbox) have not both landed.
+  // `stashed` tracks whether a pagehide flush actually wrote a journal entry,
+  // so the steady-state path (no unload) never touches localStorage.
+  /** @type {Map<string, { payload: Uint8Array, stashed: boolean }>} */
+  const pendingOwn = new Map()
+  const walPrefix = walKeyPrefix(docId)
+
+  /** @param {string} id @param {Uint8Array} payload @returns {boolean} whether the entry was stored */
+  function stashPendingOp(id, payload) {
+    try {
+      globalThis.localStorage?.setItem(walPrefix + id, bytesToBase64(payload))
+      return true
+    } catch {
+      /* quota or storage disabled: the async write remains the primary path */
+      return false
+    }
+  }
+
+  /** @param {string} id */
+  function dropStashedOp(id) {
+    try {
+      globalThis.localStorage?.removeItem(walPrefix + id)
+    } catch {
+      /* nothing to drop */
+    }
+  }
+
+  function clearStashedOps() {
+    try {
+      const ls = globalThis.localStorage
+      if (!ls) return
+      /** @type {string[]} */
+      const keys = []
+      for (let i = 0; i < ls.length; i++) {
+        const k = ls.key(i)
+        if (k && k.startsWith(walPrefix)) keys.push(k)
+      }
+      for (const k of keys) ls.removeItem(k)
+    } catch {
+      /* storage unavailable */
+    }
+  }
+
+  /**
+   * Persist every own op whose durable writes are still in flight (or failed).
+   * Synchronous, so it is safe from a `pagehide` / `visibilitychange` handler;
+   * the next load drains the journal into the cache + outbox.
+   */
+  function flushPending() {
+    if (!persist || pendingOwn.size === 0) return
+    for (const [id, entry] of pendingOwn) {
+      if (stashPendingOp(id, entry.payload)) entry.stashed = true
+    }
+  }
+
+  const pagehideListener = () => flushPending()
+  const visibilityListener = () => {
+    const d = /** @type {any} */ (globalThis.document)
+    if (d && d.visibilityState === 'hidden') flushPending()
+  }
+  if (persist && typeof globalThis.addEventListener === 'function' && typeof globalThis.document !== 'undefined') {
+    globalThis.addEventListener('pagehide', pagehideListener)
+    globalThis.document.addEventListener('visibilitychange', visibilityListener)
+  }
+
+  /**
+   * Drain the synchronous journal into the durable stores before bootstrap
+   * reads them: the page unloaded with these ops in flight, so the journal is
+   * their only copy. Idempotent with whatever async writes did land.
+   */
+  async function recoverPendingOwn() {
+    if (!persist) return
+    /** @type {string[]} */
+    let keys = []
+    try {
+      const ls = globalThis.localStorage
+      if (!ls) return
+      for (let i = 0; i < ls.length; i++) {
+        const k = ls.key(i)
+        if (k && k.startsWith(walPrefix)) keys.push(k)
+      }
+    } catch {
+      return
+    }
+    for (const key of keys) {
+      /** @type {string | null} */
+      let raw = null
+      try {
+        raw = globalThis.localStorage.getItem(key)
+      } catch {
+        return
+      }
+      if (!raw) continue
+      const payload = base64ToBytes(raw)
+      const parts = payload ? groupPartsOf(payload) : null
+      const id = key.slice(walPrefix.length)
+      if (!payload || !parts || `${parts.replica}:${parts.seq}` !== id) {
+        // Unreadable or foreign entry: drop it so it cannot wedge every load.
+        try {
+          globalThis.localStorage.removeItem(key)
+        } catch {
+          /* ignore */
+        }
+        continue
+      }
+      try {
+        if (isV3) await cacheOp(docId, payload, { own: true, format })
+        else await cacheOp(docId, payload, { own: true })
+        await enqueue(docId, id, payload)
+        noteCached(parts.replica, parts.seq)
+        try {
+          globalThis.localStorage.removeItem(key)
+        } catch {
+          /* ignore */
+        }
+      } catch (err) {
+        console.error('[sync-client] own-op recovery failed:', err)
+        // Keep the journal entry: the next load tries again.
+        return
+      }
+    }
+  }
+
   /** @type {WebSocket | null} */
   let ws = null
   let retryDelay = 1000
@@ -1092,6 +1258,8 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
           }
           clearOplogDoc(docId).catch(() => {})
           clearCacheDoc(docId).catch(() => {})
+          clearStashedOps()
+          pendingOwn.clear()
           incomplete.clear()
           repairAttempts.clear()
           saveRepairState()
@@ -1178,6 +1346,11 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    *  it survives reload before the server acks.
    *  @param {Uint8Array} payload */
   function send(payload) {
+    const pendingId = persist ? groupIdOf(payload) : null
+    // Synchronously visible to the pagehide flush: until the cache + outbox
+    // writes below both land, this is the only copy if the page goes away in
+    // the same event-loop turn.
+    if (pendingId) pendingOwn.set(pendingId, { payload, stashed: false })
     opChain = opChain
       .then(async () => {
         // Cache first and independently of the oplog: the cache is what a
@@ -1196,16 +1369,19 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
         // write were still in flight (or had failed) the floor would claim an
         // op this client cannot replay — the stale-cache hole, one layer up.
         const id = groupIdOf(payload)
+        let cached = !persist
         if (persist) {
           try {
             if (isV3) await cacheOp(docId, payload, { own: true, format })
             else await cacheOp(docId, payload, { own: true })
             const parts = groupPartsOf(payload)
             if (parts) noteCached(parts.replica, parts.seq)
+            cached = true
           } catch (err) {
             console.error('[sync-client] cache write failed:', err)
           }
         }
+        let queued = false
         if (isV3 && id && ownNextEnv !== null && ws && ws.readyState === 1 && pendingUnsequenced === 0 && outboxChecked) {
           // Assign the envelope's outer seq here and persist it with the
           // outbox row before the send: a retry after an ack loss re-sends the
@@ -1224,6 +1400,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
             throw err
           }
           ownNextEnv = envSeq + 1
+          queued = true
           sendOpFrame(payload, envSeq)
         } else if (isV3 && id) {
           // No socket/sync_state yet, the outbox has not been reconciled this
@@ -1233,9 +1410,18 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
           // queue in order at the next sync_done.
           pendingUnsequenced++
           await enqueue(docId, id, payload)
+          queued = true
         } else if (id) {
           await enqueue(docId, id, payload)
+          queued = true
           sendOpFrame(payload)
+        }
+        // Both durable stores hold the op: the journal entry is no longer the
+        // only copy (it may exist if a pagehide flush ran while we were writing).
+        if (id && cached && queued) {
+          const entry = pendingOwn.get(id)
+          if (entry?.stashed && persist) dropStashedOp(id)
+          pendingOwn.delete(id)
         }
       })
       .catch((err) => console.error('[sync-client] enqueue/send failed:', err))
@@ -1290,6 +1476,13 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     if (ws) {
       try { ws.close() } catch {}
       ws = null
+    }
+    try {
+      globalThis.removeEventListener?.('pagehide', pagehideListener)
+      const d = /** @type {any} */ (globalThis.document)
+      d?.removeEventListener?.('visibilitychange', visibilityListener)
+    } catch {
+      /* listeners were never attached */
     }
   }
 
@@ -1391,6 +1584,10 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
    */
   async function bootstrap() {
     setStatus('connecting')
+    // Ops stashed by a pagehide flush before the cache/outbox writes landed:
+    // drain them into both stores first, so the cache read and the outbox
+    // replay below see them like any other own op.
+    await recoverPendingOwn()
     // Durable v3 verdicts first: cache replay and the tail both need the skip
     // list before they apply anything.
     await loadLocalRejections()
@@ -1566,6 +1763,7 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
     sendPresence,
     sendDelete,
     destroy,
+    flushPending,
     isReady: () => ready,
     /** Unacked local ops still queued for the server. Async: it counts in
      *  IndexedDB, so it stays correct across reloads and reconnects. */
