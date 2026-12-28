@@ -1432,6 +1432,10 @@ export function createSyncClient({ wsUrl, docId, mergeOp, getToken, onStatus, on
       // newest compatible snapshot, then connects with `since` = its floors so
       // only the tail streams. A failure falls back to the normal load.
       fromSnapshot = await restoreFromSnapshot()
+      // A restored snapshot is content the op log does not hold: this doc must
+      // never be recorded as synced-empty (the next cold open would then skip
+      // the snapshot and unlock an empty editor).
+      if (fromSnapshot) sawOp = true
     }
     if (!fromSnapshot) {
       // What we already have, per replica, before `connect` asks for the rest.
