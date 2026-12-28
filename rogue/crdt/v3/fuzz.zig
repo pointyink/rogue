@@ -14,8 +14,12 @@ const Frontier = doc_mod.Frontier;
 const Snapshot = doc_mod.Snapshot;
 
 /// One random local edit — a show, a hide of 1-3 visible chars, or an insert of
-/// a 1-3 char run — appended to the caller's op list and hiding bookkeeping.
-/// Shared by both fuzzes so they cannot drift apart in coverage.
+/// a 1-12 char run — appended to the caller's op list and hiding bookkeeping.
+/// Shared by both fuzzes so they cannot drift apart in coverage. The insert run
+/// is deliberately longer than the hide span: a random interior insert then
+/// splits an earlier run across the snapshot's document order (an 8-char run
+/// cut in the middle has non-contiguous slots in a restored snapshot), which is
+/// what unified unapply has to unwind seq by seq.
 fn randomLocalOp(
     aa: std.mem.Allocator,
     doc: *Doc,
@@ -41,7 +45,7 @@ fn randomLocalOp(
         for (op.targets) |t| try hidden.append(aa, t.id);
         return .{ .hide = op };
     }
-    const n = 1 + rand.uintLessThan(usize, 3);
+    const n = 1 + rand.uintLessThan(usize, 12);
     const text = try aa.alloc(u16, n);
     for (text) |*c| c.* = 'a' + @as(u16, @intCast(rand.uintLessThan(u8, 26)));
     const at = rand.uintLessThan(u32, vis_len + 1);
